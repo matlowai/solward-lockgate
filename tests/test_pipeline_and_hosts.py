@@ -107,7 +107,7 @@ class TestStage2ShadowGrantsAndRecursion(unittest.TestCase):
 
         # 1. Granted rebase alone -> ALLOW via SCOPED_GRANT
         d1, _ = eng.evaluate_action(
-            ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="git rebase main", cwd="/mnt/work/AI/sample-project", conversation_id="conv-1")
+            ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="git rebase main", cwd="/workspace/sample-project", conversation_id="conv-1")
         )
         self.assertEqual(d1.decision, DecisionKind.ALLOW)
         self.assertEqual(d1.provenance, Provenance.SCOPED_GRANT)
@@ -184,7 +184,7 @@ class TestStage2ShadowGrantsAndRecursion(unittest.TestCase):
 
             # Undecided non-shell tool inside classifier child is ALSO DENIED (not passthrough)!
             d_tool, _ = eng.evaluate_action(
-                ToolAction(host="agy", tool_name="write_file", kind=ActionKind.FILE_ACCESS, file_paths=("/mnt/work/foo.txt",), workspace_paths=("/mnt/work",))
+                ToolAction(host="agy", tool_name="write_file", kind=ActionKind.FILE_ACCESS, file_paths=("/workspace/foo.txt",), workspace_paths=("/workspace",))
             )
             self.assertEqual(d_tool.decision, DecisionKind.DENY)
             self.assertEqual(d_tool.provenance, Provenance.RECURSION_GUARD)
@@ -218,7 +218,7 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
         act = agy.decode_input(
             {
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "cat id_ed25519", "Cwd": os.path.expanduser("~/.ssh")}},
-                "cwd": "/mnt/work/AI/solward-lockgate",
+                "cwd": "/workspace/sample-project",
             }
         )
         self.assertEqual(act.cwd, os.path.expanduser("~/.ssh"))
@@ -302,12 +302,12 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
         real_like = {
             "conversationId": "b05f4f92-19db-4d22-b277-2ce99c9fc9f5",
             "rootConversationId": "b05f4f92-19db-4d22-b277-2ce99c9fc9f5",
-            "workspacePaths": ["/mnt/work/AI/sample-project"],
+            "workspacePaths": ["/workspace/sample-project"],
             "transcriptPath": "/home/user/.gemini/antigravity-cli/brain/session-1/transcript.jsonl",
             "modelName": "gemini-4-neon-high",
             "lastUserInput": "check git status",
             "hookEventName": "PreToolUse",
-            "cwd": "/mnt/work/AI/sample-project",
+            "cwd": "/workspace/sample-project",
             "stepIdx": 12,
             "toolCall": {
                 "id": "toolu_01",
@@ -569,8 +569,8 @@ class TestHarvestReplayAndSuggest(unittest.TestCase):
             (p / "mixed.jsonl").write_text(
                 "\n".join(
                     [
-                        json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": '"git status"', "Cwd": "/mnt/work/AI/solward-lockgate"}}}),
-                        json.dumps({"name": "exec_command", "arguments": json.dumps({"cmd": "rm -rf ./old", "workdir": "/mnt/work"})}),
+                        json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": '"git status"', "Cwd": "/workspace/sample-project"}}}),
+                        json.dumps({"name": "exec_command", "arguments": json.dumps({"cmd": "rm -rf ./old", "workdir": "/workspace"})}),
                         json.dumps({"toolCall": {"name": "bash", "arguments": {"command": "git push --force-with-lease origin main"}}}),
                         json.dumps({"type": "tool_use", "name": "Bash", "input": {"command": "agy models"}}),
                     ]

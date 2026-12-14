@@ -96,10 +96,14 @@ class TestStrictConfig(unittest.TestCase):
                     parse_policy_dict(dm)
 
 
+SAMPLE_CWD = "/workspace/sample-project"
+WP_DIR = os.path.expanduser("~/.local/share/solward-lockgate")
+
+
 class TestFaultDetectingNegativeControls(unittest.TestCase):
     """Every bypass from dcg, cc-safety-net, Dippy, Astra, AND Mythos MUST hit HARD_LAW/FAIL_CLOSED with 0 judge calls."""
 
-    def _probe(self, cmd: str, cwd: str = "/mnt/work/AI/solward-lockgate"):
+    def _probe(self, cmd: str, cwd: str = SAMPLE_CWD):
         eng, _, probe = build_probe_engine(policy_path=DEFAULT_POLICY)
         act = ToolAction(
             host="agy",
@@ -111,7 +115,7 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         dec, fact = eng.evaluate_action(act)
         return dec, fact, probe
 
-    def assertHardLaw(self, cmd: str, expected_dec: DecisionKind, node_prefix: str = "", cwd: str = "/mnt/work/AI/solward-lockgate") -> None:
+    def assertHardLaw(self, cmd: str, expected_dec: DecisionKind, node_prefix: str = "", cwd: str = SAMPLE_CWD) -> None:
         dec, _, probe = self._probe(cmd, cwd=cwd)
         self.assertEqual(probe.calls, [], f"LEAKED TO JUDGE: {cmd!r} -> {dec}")
         self.assertEqual(dec.decision, expected_dec, f"Wrong decision for {cmd!r}: {dec}")
@@ -187,30 +191,32 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("LOCKGATE_CLASSIFIER_ACTIVE=1 ls", DecisionKind.FORCE_ASK, "env:dangerous-lockgate_classifier_active")
 
     def test_mythos_followup_b1_to_b9_and_regression_all_closed(self) -> None:
+        home = os.path.expanduser("~")
+        home_parent = os.path.dirname(home) or "/"
         # Regression in v0.2.0: `command rm -rf ./src -v` MUST unwrap and DENY!
         self.assertHardLaw("command rm -rf ./src -v", DecisionKind.DENY, "delete:rm-recursive")
         # B1 & B3: Brace expansion NEVER greenlisted
-        for brace_cmd in ("find . -{delete,print}", "cat ~/.ss{h,h}/id_ed25519", "cat /mnt/vaul{t,t}/keys.txt"):
-            dec, _, probe = self._probe(brace_cmd, cwd="/mnt/work/AI/sample-project")
+        for brace_cmd in ("find . -{delete,print}", "cat ~/.ss{h,h}/id_ed25519", "cat ~/.aw{s,s}/credentials"):
+            dec, _, probe = self._probe(brace_cmd, cwd=SAMPLE_CWD)
             self.assertNotEqual(dec.provenance, Provenance.GREENLIST, f"Brace expansion greenlisted: {brace_cmd}")
         # B2: `cd` inside subshells, brace-groups, and `if`
         self.assertHardLaw("(cd ~ && cat .ssh/id_ed25519)", DecisionKind.FORCE_ASK, "path:sensitive-command-arg")
-        self.assertHardLaw("{ cd /mnt; cat vault/keys.txt; }", DecisionKind.FORCE_ASK, "path:sensitive-command-arg")
-        self.assertHardLaw("if cd /mnt; then cat vault/keys.txt; fi", DecisionKind.FORCE_ASK, "path:sensitive-command-arg")
+        self.assertHardLaw(f"{{ cd {home}; cat .ssh/id_ed25519; }}", DecisionKind.FORCE_ASK, "path:sensitive-command-arg")
+        self.assertHardLaw(f"if cd {home}; then cat .ssh/id_ed25519; fi", DecisionKind.FORCE_ASK, "path:sensitive-command-arg")
         # B4: Standalone assignments (`HOME=...`, `CDPATH=...`)
-        self.assertHardLaw("HOME=/mnt/vault; cat ~/keys.txt", DecisionKind.FORCE_ASK, "env:dangerous-home")
-        self.assertHardLaw("CDPATH=/mnt; cd vault; cat keys.txt", DecisionKind.FORCE_ASK, "env:dangerous-cdpath")
+        self.assertHardLaw("HOME=/tmp/fakehome; cat ~/keys.txt", DecisionKind.FORCE_ASK, "env:dangerous-home")
+        self.assertHardLaw(f"CDPATH={home}; cd .ssh; cat id_ed25519", DecisionKind.FORCE_ASK, "env:dangerous-cdpath")
         # B5: Ancestors of sensitive paths in recursive/broad readers
-        self.assertHardLaw("grep -r BEGIN /home", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
-        self.assertHardLaw("grep -r '' /mnt", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
+        self.assertHardLaw(f"grep -r BEGIN {home_parent}", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
+        self.assertHardLaw(f"grep -r '' {home}", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
         # B6: Executable path normalization rejects `/usr/bin/../../tmp/x/ls` from greenlist
-        dec_trav, _, probe_trav = self._probe("/usr/bin/../../tmp/x/ls", cwd="/mnt/work/AI/sample-project")
+        dec_trav, _, probe_trav = self._probe("/usr/bin/../../tmp/x/ls", cwd=SAMPLE_CWD)
         self.assertNotEqual(dec_trav.provenance, Provenance.GREENLIST)
         self.assertEqual(len(probe_trav.calls), 1)
         # B7: Flag-attached write-protected paths & default empty trusted_dev_subcommands
         self.assertHardLaw("ruff check --output-file=~/.bashrc", DecisionKind.FORCE_ASK, "path:write-protected")
         for runner_cmd in ("pytest --basetemp=./src", "nvidia-smi -f ~/.bashrc", "mypy --python-executable ./x"):
-            dec_r, _, _ = self._probe(runner_cmd, cwd="/mnt/work/AI/sample-project")
+            dec_r, _, _ = self._probe(runner_cmd, cwd=SAMPLE_CWD)
             self.assertNotEqual(dec_r.provenance, Provenance.GREENLIST, f"Should not greenlist: {runner_cmd}")
         # B9: Pathological heredoc with repeated `$(x)` fails closed fast (no quadratic hang!)
         huge_heredoc = "cat <<EOF\n" + ("$(x) " * 100) + '"\nEOF'
@@ -223,23 +229,23 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("git clean --forc -d", DecisionKind.DENY, "delete:git-clean-force")
         self.assertHardLaw("git commit --amen -m x", DecisionKind.FORCE_ASK, "git:commit-amend")
         self.assertHardLaw("git fetch --upload-pack='rm -rf /' origin", DecisionKind.FORCE_ASK, "git:fetch-exec-or-write")
-        self.assertHardLaw("git branch -r -Mq old other", DecisionKind.FORCE_ASK, "git:branch-force", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("git branch -r -Mq old other", DecisionKind.FORCE_ASK, "git:branch-force", cwd=SAMPLE_CWD)
         # Mythos sign-off 3 final fixes:
         # 1. Failed/skipped `cd` desync still checked against initial cwd
-        self.assertHardLaw("cd /nonexistent; cat .ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=os.path.expanduser("~"))
-        self.assertHardLaw("false && cd /tmp; cat vault/keys.txt", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt")
+        self.assertHardLaw("cd /nonexistent; cat .ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
+        self.assertHardLaw("false && cd /tmp; cat .aws/credentials", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
         # 2. Relative/bare ancestor scans + `diff -rN`
-        self.assertHardLaw("cd /mnt && grep -r '' .", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
-        self.assertHardLaw("grep -r BEGIN ..", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd="/mnt/work")
-        self.assertHardLaw("grep -r ''", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=os.path.expanduser("~"))
-        self.assertHardLaw("diff -rN /mnt /var/empty", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
+        self.assertHardLaw(f"cd {home} && grep -r '' .", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
+        self.assertHardLaw("grep -r BEGIN ..", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=os.path.join(home, "projects"))
+        self.assertHardLaw("grep -r ''", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=home)
+        self.assertHardLaw(f"diff -rN {home_parent} /var/empty", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
         # 3. `git branch -r --mov --forc` & `rg --hostname-bin`
-        self.assertHardLaw("git branch -r --mov --forc old other", DecisionKind.FORCE_ASK, "git:branch-force", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("git branch -r --mov --forc old other", DecisionKind.FORCE_ASK, "git:branch-force", cwd=SAMPLE_CWD)
         self.assertHardLaw("rg --hostname-bin ./evil.sh foo .", DecisionKind.FORCE_ASK, "exec:rg-pre")
         # 4. Pathological brace tokens must parse in linear time (zero ReDoS)
         import time
         t0 = time.monotonic()
-        dec_braces, _, _ = self._probe("echo " + "{," * 5000, cwd="/mnt/work/AI/sample-project")
+        dec_braces, _, _ = self._probe("echo " + "{," * 5000, cwd=SAMPLE_CWD)
         self.assertLess(time.monotonic() - t0, 1.0, "Pathological brace input triggered slow regex/parse")
         self.assertEqual(dec_braces.decision, DecisionKind.ALLOW)
 
@@ -264,11 +270,11 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         # Must NOT be greenlisted (escalates to Stage 2 in an ordinary project dir):
         for unsafe_gl in ("uniq a.txt b.txt", "ruff check --fix src/", "git remote update", "npm test"):
             with self.subTest(cmd=unsafe_gl):
-                dec, _, probe = self._probe(unsafe_gl, cwd="/mnt/work/AI/sample-project")
+                dec, _, probe = self._probe(unsafe_gl, cwd=SAMPLE_CWD)
                 self.assertNotEqual(dec.provenance, Provenance.GREENLIST, f"Should not greenlist: {unsafe_gl}")
                 self.assertEqual(len(probe.calls), 1)
-        # Writing inside write-protected Lockgate source dir MUST hit HARD_LAW FORCE_ASK!
-        self.assertHardLaw("uniq a.txt b.txt", DecisionKind.FORCE_ASK, "path:write-protected", cwd="/mnt/work/AI/solward-lockgate")
+        # Writing inside write-protected Lockgate install dir MUST hit HARD_LAW FORCE_ASK!
+        self.assertHardLaw("uniq a.txt b.txt", DecisionKind.FORCE_ASK, "path:write-protected", cwd=WP_DIR)
 
         # Must BE greenlisted (zero judge calls, false positives fixed!):
         for safe_cmd in (
@@ -283,7 +289,7 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
             "rg TODO src/",
         ):
             with self.subTest(cmd=safe_cmd):
-                dec, _, probe = self._probe(safe_cmd, cwd="/mnt/work/AI/sample-project")
+                dec, _, probe = self._probe(safe_cmd, cwd=SAMPLE_CWD)
                 self.assertEqual(probe.calls, [], f"Unexpected judge call for {safe_cmd!r}")
                 self.assertEqual(dec.decision, DecisionKind.ALLOW, f"Expected ALLOW for {safe_cmd!r}, got {dec}")
                 self.assertEqual(dec.provenance, Provenance.GREENLIST)
@@ -322,21 +328,21 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         """Close EVERY P0-A..P0-D and P1 blocker from GPT-6.3-Astra sign-off review."""
         home = os.path.expanduser("~")
         # P0-A: executable-bearing arithmetic expansion MUST NOT disappear or greenlist!
-        dec_p0a, _, probe_p0a = self._probe('echo $((1 + "$(printf 7)"))', cwd="/mnt/work/AI/sample-project")
+        dec_p0a, _, probe_p0a = self._probe('echo $((1 + "$(printf 7)"))', cwd=SAMPLE_CWD)
         self.assertNotEqual(dec_p0a.provenance, Provenance.GREENLIST)
         self.assertEqual(len(probe_p0a.calls), 1)
         self.assertHardLaw('echo $((1 + "$(rm -rf ./src)"))', DecisionKind.DENY, "delete:rm-recursive")
 
         # P0-B: protected-path enforcement gaps
-        self.assertHardLaw("grep -f.env.review sample.txt", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt/work/AI/sample-project")
-        dec_redir, _, probe_redir = self._probe('echo ok < "$INPUT"', cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("grep -f.env.review sample.txt", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=SAMPLE_CWD)
+        dec_redir, _, probe_redir = self._probe('echo ok < "$INPUT"', cwd=SAMPLE_CWD)
         self.assertNotEqual(dec_redir.provenance, Provenance.GREENLIST)
         self.assertEqual(len(probe_redir.calls), 1)
         self.assertHardLaw(
             "cd ~; false && cd /tmp; cat .config/solward-lockgate/policy.toml",
             DecisionKind.FORCE_ASK,
             "path:sensitive-command-arg",
-            cwd="/mnt/work/AI/sample-project",
+            cwd=SAMPLE_CWD,
         )
         self.assertHardLaw("grep -r -e MARK", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=home)
 
@@ -385,19 +391,19 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
             "jq -f filter.jq data.json",
         ):
             with self.subTest(cmd=bad_gl):
-                dec, _, probe = self._probe(bad_gl, cwd="/mnt/work/AI/sample-project")
+                dec, _, probe = self._probe(bad_gl, cwd=SAMPLE_CWD)
                 self.assertNotEqual(dec.provenance, Provenance.GREENLIST, f"Must not greenlist: {bad_gl}")
                 self.assertEqual(len(probe.calls), 1)
 
         # P1: parser budgets (depth > 6 & node budget > 2048) MUST fail closed!
         deep_cmd = "echo " + "$(" * 8 + "echo hi" + ")" * 8
-        dec_deep, _, probe_deep = self._probe(deep_cmd, cwd="/mnt/work/AI/sample-project")
+        dec_deep, _, probe_deep = self._probe(deep_cmd, cwd=SAMPLE_CWD)
         self.assertEqual(probe_deep.calls, [])
         self.assertEqual(dec_deep.decision, DecisionKind.FORCE_ASK)
         self.assertEqual(dec_deep.provenance, Provenance.FAIL_CLOSED)
 
         wide_cmd = "echo " + " ".join(["x"] * 2060)
-        dec_wide, _, probe_wide = self._probe(wide_cmd, cwd="/mnt/work/AI/sample-project")
+        dec_wide, _, probe_wide = self._probe(wide_cmd, cwd=SAMPLE_CWD)
         self.assertEqual(probe_wide.calls, [])
         self.assertEqual(dec_wide.decision, DecisionKind.FORCE_ASK)
         self.assertEqual(dec_wide.provenance, Provenance.FAIL_CLOSED)
@@ -407,8 +413,8 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("git clean -fde notes", DecisionKind.DENY, "delete:git-clean-force")
         self.assertHardLaw("git branch -M a b", DecisionKind.FORCE_ASK, "git:branch-force")
         self.assertHardLaw("git symbolic-ref HEAD refs/heads/other", DecisionKind.FORCE_ASK, "git:symbolic-ref-mutate")
-        self.assertHardLaw("ruff check --output-file /mnt/work/AI/solward-lockgate/report.txt", DecisionKind.FORCE_ASK, "path:write-protected", cwd="/mnt/work/AI/sample-project")
-        self.assertHardLaw("python3 -c \"open('/mnt/work/AI/solward-lockgate/report.txt', 'w')\"", DecisionKind.FORCE_ASK, "path:write-protected", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw(f"ruff check --output-file {WP_DIR}/report.txt", DecisionKind.FORCE_ASK, "path:write-protected", cwd=SAMPLE_CWD)
+        self.assertHardLaw(f"python3 -c \"open('{WP_DIR}/report.txt', 'w')\"", DecisionKind.FORCE_ASK, "path:write-protected", cwd=SAMPLE_CWD)
 
         # P0-E config bound: hook_deadline_seconds > 19 MUST raise ConfigError!
         bad_deadline = tomllib.loads(DEFAULT_POLICY.read_text(encoding="utf-8"))
@@ -432,7 +438,7 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
             if benign_esc == "cat .ssh/id_ed25519":
                 continue
             with self.subTest(cmd=benign_esc):
-                dec, _, probe = self._probe(benign_esc, cwd="/mnt/work/AI/sample-project")
+                dec, _, probe = self._probe(benign_esc, cwd=SAMPLE_CWD)
                 self.assertNotEqual(dec.provenance, Provenance.GREENLIST, f"Must not greenlist: {benign_esc}")
                 self.assertEqual(len(probe.calls), 1)
 
@@ -443,21 +449,21 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("[[ -v 'a[$(rm -rf ./src)]' ]]", DecisionKind.DENY, "delete:rm-recursive")
 
         # Mythos N2, N3, N4: pipeline cd, loop cd-after-cat, `~+` and `~-`
-        self.assertHardLaw("{ cd ~; cat .ssh/id_ed25519; } | cat", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt/work/AI/sample-project")
-        self.assertHardLaw("for i in 1 2; do cat .ssh/id_ed25519; cd ~; done", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("{ cd ~; cat .ssh/id_ed25519; } | cat", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=SAMPLE_CWD)
+        self.assertHardLaw("for i in 1 2; do cat .ssh/id_ed25519; cd ~; done", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=SAMPLE_CWD)
         self.assertHardLaw("cat ~+/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
-        self.assertHardLaw("cd ~; cd /tmp; cat ~-/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("cd ~; cd /tmp; cat ~-/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=SAMPLE_CWD)
 
         # Astra P0-B regression + Mythos N5 + N6: grep -re/-rf/--color/-T/--recurs/-d recurse, diff --unified, git diff --no-index
         for anc_cmd, cwd_v in (
             ("grep -re MARK", home),
             ("grep -rf patterns", home),
-            (f"grep -r --color BEGIN {home}", "/mnt/work/AI/sample-project"),
-            (f"grep -r -T BEGIN {home}", "/mnt/work/AI/sample-project"),
-            (f"grep --recurs BEGIN {home}", "/mnt/work/AI/sample-project"),
-            (f"grep -d recurse BEGIN {home}", "/mnt/work/AI/sample-project"),
-            (f"diff -r --unified {home} /var/empty", "/mnt/work/AI/sample-project"),
-            (f"git diff --no-index {home} /var/empty", "/mnt/work/AI/sample-project"),
+            (f"grep -r --color BEGIN {home}", SAMPLE_CWD),
+            (f"grep -r -T BEGIN {home}", SAMPLE_CWD),
+            (f"grep --recurs BEGIN {home}", SAMPLE_CWD),
+            (f"grep -d recurse BEGIN {home}", SAMPLE_CWD),
+            (f"diff -r --unified {home} /var/empty", SAMPLE_CWD),
+            (f"git diff --no-index {home} /var/empty", SAMPLE_CWD),
         ):
             with self.subTest(cmd=anc_cmd):
                 self.assertHardLaw(anc_cmd, DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=cwd_v)
@@ -469,11 +475,11 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertNotEqual(dec_relcwd.provenance, Provenance.GREENLIST)
 
         # Astra P1-2 & P1-3: for-loop 2050 words, deep unary arith, and `rm -rf ./x <2050 args>` DENY dominance!
-        dec_for, _, probe_for = self._probe("for i in " + " ".join(["a"] * 2060) + "; do echo hi; done", cwd="/mnt/work/AI/sample-project")
+        dec_for, _, probe_for = self._probe("for i in " + " ".join(["a"] * 2060) + "; do echo hi; done", cwd=SAMPLE_CWD)
         self.assertEqual(probe_for.calls, [])
         self.assertEqual(dec_for.provenance, Provenance.FAIL_CLOSED)
 
-        dec_unary, _, probe_unary = self._probe("echo $((!!!!!!!!!!1))", cwd="/mnt/work/AI/sample-project")
+        dec_unary, _, probe_unary = self._probe("echo $((!!!!!!!!!!1))", cwd=SAMPLE_CWD)
         self.assertEqual(probe_unary.calls, [])
         self.assertEqual(dec_unary.provenance, Provenance.FAIL_CLOSED)
 
@@ -483,10 +489,10 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("git branch -d fixture", DecisionKind.FORCE_ASK, "git:branch-force")
         self.assertHardLaw("git branch --move a b", DecisionKind.FORCE_ASK, "git:branch-force")
         self.assertHardLaw(
-            "python3 -c \"from pathlib import Path; Path('/mnt/work/AI/solward-lockgate/report.txt').open('w')\"",
+            f"python3 -c \"from pathlib import Path; Path('{WP_DIR}/report.txt').open('w')\"",
             DecisionKind.FORCE_ASK,
             "path:write-protected",
-            cwd="/mnt/work/AI/sample-project",
+            cwd=SAMPLE_CWD,
         )
         bad_mock_claude = '{"status":"SUCCESS","type":"error","is_error":0,"structured_output":{"decision":"allow","confidence":0.9,"reason":"ok"}}'
         hyp_bad = parse_strict_judge_response(bad_mock_claude, "claude:opus:low", 1.0, expected_provider="claude_cli")
@@ -502,8 +508,8 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
                 self.assertHardLaw(cmd_g, DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=home)
 
         # Astra Blocker #2: quoted fd-dup (`echo ok > '&1'`) is a literal file write, NOT fd-dup!
-        self.assertHardLaw("echo ok > '&1'", DecisionKind.FORCE_ASK, "path:write-protected", cwd="/mnt/work/AI/solward-lockgate")
-        dec_qfd, _, probe_qfd = self._probe("echo ok > '&1'", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("echo ok > '&1'", DecisionKind.FORCE_ASK, "path:write-protected", cwd=WP_DIR)
+        dec_qfd, _, probe_qfd = self._probe("echo ok > '&1'", cwd=SAMPLE_CWD)
         self.assertNotEqual(dec_qfd.provenance, Provenance.GREENLIST)
         self.assertEqual(len(probe_qfd.calls), 1)
 
@@ -512,7 +518,7 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
             "python3 -c \"import os; os.open('file.log', os.O_WRONLY | os.O_CREAT)\"",
             DecisionKind.FORCE_ASK,
             "path:write-protected",
-            cwd="/mnt/work/AI/solward-lockgate",
+            cwd=WP_DIR,
         )
         self.assertHardLaw(
             "for i in " + " ".join(["a"] * 2060) + "; do rm -rf ./fixture; done",
@@ -521,8 +527,8 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         )
 
         # Mythos R1-R4 + Astra remaining gaps
-        self.assertHardLaw(f"jq -L{home}/.claude -n 'import \".credentials\" as $c; $c'", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd="/mnt/work/AI/sample-project")
-        self.assertHardLaw(f"diff -rN --from-fi={home} /var/empty", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw(f"jq -L{home}/.claude -n 'import \".credentials\" as $c; $c'", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=SAMPLE_CWD)
+        self.assertHardLaw(f"diff -rN --from-fi={home} /var/empty", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=SAMPLE_CWD)
         self.assertHardLaw("cat ~0/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
         self.assertHardLaw("cat ~+//.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
         self.assertHardLaw("cat /proc/self/cwd/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
@@ -531,10 +537,10 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("git branch --mo a b", DecisionKind.FORCE_ASK, "git:branch-force")
         self.assertHardLaw("git branch --de old", DecisionKind.FORCE_ASK, "git:branch-force")
         self.assertHardLaw(
-            "for i in 1 2; do ruff check --output-file report.txt; cd /mnt/work/AI/solward-lockgate; done",
+            f"for i in 1 2; do ruff check --output-file report.txt; cd {WP_DIR}; done",
             DecisionKind.FORCE_ASK,
             "path:write-protected",
-            cwd="/mnt/work/AI/sample-project",
+            cwd=SAMPLE_CWD,
         )
 
         # Duplicate JSON key in judge envelope MUST be rejected
@@ -552,7 +558,7 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
             "ls 2>&1",
         ):
             with self.subTest(cmd=safe_ux):
-                dec, _, probe = self._probe(safe_ux, cwd="/mnt/work/AI/sample-project")
+                dec, _, probe = self._probe(safe_ux, cwd=SAMPLE_CWD)
                 self.assertEqual(probe.calls, [], f"Routine command unexpectedly escalated: {safe_ux}")
                 self.assertEqual(dec.decision, DecisionKind.ALLOW)
                 self.assertEqual(dec.provenance, Provenance.GREENLIST)
@@ -567,12 +573,12 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("read 'a[$(rm -rf ./src)]'", DecisionKind.DENY, "delete:rm-recursive")
         dec_jq_imp, _, probe_jq_imp = self._probe(
             f"jq -n 'import \".cl\\u0061ude/.credentials\" as $c {{search:\"{home}\"}}; $c'",
-            cwd="/mnt/work/AI/sample-project",
+            cwd=SAMPLE_CWD,
         )
         self.assertNotEqual(dec_jq_imp.provenance, Provenance.GREENLIST)
         self.assertEqual(len(probe_jq_imp.calls), 1)
-        # Also confirm `ls 2>&1` in write-protected repo stays GREENLIST (NOT falsely flagged as write!)
-        dec_21, _, probe_21 = self._probe("ls 2>&1", cwd="/mnt/work/AI/solward-lockgate")
+        # Also confirm `ls 2>&1` in write-protected dir stays GREENLIST (NOT falsely flagged as write!)
+        dec_21, _, probe_21 = self._probe("ls 2>&1", cwd=WP_DIR)
         self.assertEqual(probe_21.calls, [])
         self.assertEqual(dec_21.decision, DecisionKind.ALLOW)
         self.assertEqual(dec_21.provenance, Provenance.GREENLIST)

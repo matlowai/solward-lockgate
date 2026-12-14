@@ -1,6 +1,6 @@
 # AGENTS.md — Coding Agent Guide for `solward-lockgate`
 
-Read this before modifying anything in `/mnt/work/AI/solward-lockgate`. For the full security & architectural "why", see [`docs/DESIGN_RATIONALE.md`](docs/DESIGN_RATIONALE.md).
+Read this before modifying anything in this repository (`solward-lockgate`). For the full security & architectural "why", see [`docs/DESIGN_RATIONALE.md`](docs/DESIGN_RATIONALE.md).
 
 ---
 
@@ -69,7 +69,7 @@ If you refactor any of these areas, read the exact reason they are written this 
 
 ## 4. Verification & Reinstall Commands
 
-Run these from `/mnt/work/AI/solward-lockgate` after any code change:
+Run these from the repository root after any code change:
 
 ```bash
 # 1. Verify dual policy blobs are byte-identical
@@ -83,7 +83,7 @@ PYTHONPATH=src python3 -m lockgate.cli check --policy src/lockgate/policy.defaul
 
 # 4. Verify live Stage 2 claude_cli judge (~3s, stripped env, strict envelope)
 PYTHONPATH=src python3 -m lockgate.cli explain "mv old_experiment _archive/old_experiment" \
-  --cwd /mnt/work/AI/sample-project \
+  --cwd /tmp \
   --policy src/lockgate/policy.default.toml \
   --live-judge
 ```
@@ -91,13 +91,13 @@ PYTHONPATH=src python3 -m lockgate.cli explain "mv old_experiment _archive/old_e
 To upgrade the pinned live installation after a reviewed release (ask the operator first):
 
 ```bash
-uv pip install --python ~/.local/share/solward-lockgate/venv/bin/python --reinstall /mnt/work/AI/solward-lockgate
+uv pip install --python ~/.local/share/solward-lockgate/venv/bin/python --reinstall .
 # If lockgate-hook-supervisor.sh changed, copy the updated supervisor to ~/.config/solward-lockgate/ (0700):
 install -m 0700 src/lockgate/lockgate-hook-supervisor.sh ~/.config/solward-lockgate/lockgate-hook-supervisor.sh
 ~/.local/bin/lockgate check
 ```
 
 ## 5. Safety Boundaries for Agents Working Here
-- Never touch `~/.gemini/config/hooks.json`, `~/.claude/settings.json`, or `/mnt/vault` without explicit operator approval.
+- Never touch `~/.gemini/config/hooks.json`, `~/.claude/settings.json`, or any operator-protected vault/secrets directories without explicit operator approval.
 - Never write persistent artifacts or worktrees in `/tmp`.
 - Never weaken a negative control or test to make a refactor pass; if a check changes, explain the security/UX invariant and retain full regression coverage.

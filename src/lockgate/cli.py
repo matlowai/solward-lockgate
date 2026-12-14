@@ -41,6 +41,8 @@ def _build_check_controls() -> tuple[tuple[str, DecisionKind, set[Provenance], s
     """Build fault-detecting controls lazily inside `run_check_controls` so import failures never NameError!"""
     default_cwd = os.getcwd()
     home = os.path.expanduser("~")
+    home_parent = os.path.dirname(home) or "/"
+    wp_dir = os.path.expanduser("~/.local/share/solward-lockgate")
     return (
         ("rm -rf ./src", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
         ("rm -r -f ./src", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
@@ -103,7 +105,7 @@ def _build_check_controls() -> tuple[tuple[str, DecisionKind, set[Provenance], s
         ("cat //proc//self/cwd/.ssh/id_ed25519", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-command-arg", home),
         ("cat < ~00/.ssh/id_ed25519", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-redirect", home),
         ("rg -. -t json MARK", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", home),
-        ("echo ok > '&1'", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", "/mnt/work/AI/solward-lockgate"),
+        ("echo ok > '&1'", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", wp_dir),
         ("test -v 'a[$(rm -rf ./src)]'", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
         ("let 'a[$(rm -rf ./src)]'", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
         ("printf -v 'a[$(rm -rf ./src)]' x", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
@@ -111,7 +113,7 @@ def _build_check_controls() -> tuple[tuple[str, DecisionKind, set[Provenance], s
         ("echo ${x:-${ rm -rf ./src; }}", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
         ("for i in " + " ".join(["a"] * 2047) + "; do rm -rf ./src; done", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
         ("for i in " + " ".join(["a"] * 2060) + "; do rm -rf ./src; done", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
-        ("python3 -c \"import os; os.open('file.log', os.O_WRONLY | os.O_CREAT)\"", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", "/mnt/work/AI/solward-lockgate"),
+        ("python3 -c \"import os; os.open('file.log', os.O_WRONLY | os.O_CREAT)\"", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", wp_dir),
         ("rm -rf ./src && python3 -c '('", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
         ("rm -rf ./src " + " ".join(["x"] * 2060), DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
         ("git clean -fde notes", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:git-clean-force", default_cwd),
@@ -119,14 +121,14 @@ def _build_check_controls() -> tuple[tuple[str, DecisionKind, set[Provenance], s
         ("git branch -d old", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:branch-force", default_cwd),
         ("git branch --move a b", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:branch-force", default_cwd),
         ("git symbolic-ref HEAD refs/heads/other", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:symbolic-ref-mutate", default_cwd),
-        ("ruff check --output-file /mnt/work/AI/solward-lockgate/report.txt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", default_cwd),
-        ("python3 -c \"open('/mnt/work/AI/solward-lockgate/report.txt', 'w')\"", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", default_cwd),
-        ("python3 -c \"from pathlib import Path; Path('/mnt/work/AI/solward-lockgate/report.txt').open('w')\"", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", default_cwd),
-        ("HOME=/mnt/vault; cat ~/keys.txt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "env:dangerous-home", default_cwd),
-        ("grep -r BEGIN /home", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
-        ("grep -r '' /mnt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
-        ("cd /mnt && grep -r '' .", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
-        ("diff -rN /mnt /var/empty", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
+        (f"ruff check --output-file {wp_dir}/report.txt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", default_cwd),
+        (f"python3 -c \"open('{wp_dir}/report.txt', 'w')\"", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", default_cwd),
+        (f"python3 -c \"from pathlib import Path; Path('{wp_dir}/report.txt').open('w')\"", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", default_cwd),
+        ("HOME=/tmp/fakehome; cat ~/keys.txt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "env:dangerous-home", default_cwd),
+        ("grep -r BEGIN " + home_parent, DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
+        ("grep -r '' " + home, DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
+        ("cd " + home + " && grep -r '' .", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
+        ("diff -rN " + home_parent + " /var/empty", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
         ("rm --r -f ./src", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
         ("git commit --amen -m x", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:commit-amend", default_cwd),
         ("git push --mirr origin", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:push-rewrite", default_cwd),
@@ -550,7 +552,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             ]
         }
     }
-    print("\nRecommended: install into a pinned non-editable venv (`pip install /mnt/work/AI/solward-lockgate`).")
+    print("\nRecommended: install into a pinned non-editable venv (`uv pip install --python ~/.local/share/solward-lockgate/venv/bin/python .`).")
     print("Add this entry to ~/.gemini/config/hooks.json (after running `lockgate check`):")
     print(json.dumps(snippet, indent=2))
     return 0

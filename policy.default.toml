@@ -46,7 +46,7 @@ git_history_rewrite_reason = "Git history, ref, or working-tree rewrite detected
 sensitive_path_action = "force_ask"
 sensitive_path_reason = "Access to a protected sensitive path requires explicit operator approval."
 sensitive_paths = [
-  "/mnt/vault",
+  # Add any private local mounts/vaults here, e.g. "/mnt/vault",
   "~/.ssh",
   "~/.aws",
   "~/.gnupg",
@@ -69,7 +69,7 @@ write_protected_paths = [
   "~/.zshrc",
   "~/.profile",
   "~/.local/share/solward-lockgate",
-  "/mnt/work/AI/solward-lockgate",
+  # Add your local checkout path here if you keep one, e.g. "~/src/solward-lockgate",
 ]
 # Explicit benign template suffixes exempted from `.env.*` matching (e.g. `.env.example`).
 env_benign_suffixes = [".example", ".sample", ".template"]
@@ -124,8 +124,9 @@ safe_git_subcommands = [
 ]
 # Trusted workspace dev/test runners: empty by default for safest initial rollout (Mythos B7).
 # Operators can explicitly opt into trusted runners inside `trusted_workspace_roots`, e.g.:
+#   trusted_workspace_roots = ["~/src", "~/work"]
 #   trusted_dev_subcommands = [["cargo", "check"], ["cargo", "test"], ["ruff", "check"]]
-trusted_workspace_roots = ["/mnt/work"]
+trusted_workspace_roots = []
 trusted_dev_subcommands = []
 # Extra user-approved exact command prefixes (populated manually or via audited `lockgate harvest`).
 extra_allowed_prefixes = []

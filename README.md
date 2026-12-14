@@ -22,8 +22,11 @@ Built after auditing `destructive_command_guard`, `cc-safety-net`, and `Dippy` l
 Install into an isolated, non-editable venv (using `uv`, or a standard `pip` environment with build isolation enabled) so edits in your working checkout never affect the live security gate:
 
 ```bash
+git clone https://github.com/matlowai/solward-lockgate.git
+cd solward-lockgate
+
 uv venv ~/.local/share/solward-lockgate/venv
-uv pip install --python ~/.local/share/solward-lockgate/venv/bin/python /mnt/work/AI/solward-lockgate
+uv pip install --python ~/.local/share/solward-lockgate/venv/bin/python .
 ln -sf ~/.local/share/solward-lockgate/venv/bin/lockgate ~/.local/bin/lockgate
 
 # Create ~/.config/solward-lockgate/policy.toml (0600) and print the supervised agy hooks.json snippet
@@ -50,7 +53,7 @@ lockgate replay ~/.config/solward-lockgate/receipts.jsonl --policy ./policy.cand
 ## Running Tests
 
 ```bash
-cd /mnt/work/AI/solward-lockgate
+cd solward-lockgate
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 -m lockgate.cli check --policy src/lockgate/policy.default.toml
 ```
