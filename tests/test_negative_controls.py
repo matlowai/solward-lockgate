@@ -226,6 +226,26 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         dec_br, _, probe_br = self._probe("git branch -r -Mq old other", cwd="/mnt/work/AI/sample-project")
         self.assertNotEqual(dec_br.provenance, Provenance.GREENLIST)
         self.assertEqual(len(probe_br.calls), 1)
+        # Mythos sign-off 3 final fixes:
+        # 1. Failed/skipped `cd` desync still checked against initial cwd
+        self.assertHardLaw("cd /nonexistent; cat .ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=os.path.expanduser("~"))
+        self.assertHardLaw("false && cd /tmp; cat vault/keys.txt", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt")
+        # 2. Relative/bare ancestor scans + `diff -rN`
+        self.assertHardLaw("cd /mnt && grep -r '' .", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
+        self.assertHardLaw("grep -r BEGIN ..", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd="/mnt/work")
+        self.assertHardLaw("grep -r ''", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=os.path.expanduser("~"))
+        self.assertHardLaw("diff -rN /mnt /var/empty", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
+        # 3. `git branch -r --mov --forc` & `rg --hostname-bin`
+        dec_bm, _, probe_bm = self._probe("git branch -r --mov --forc old other", cwd="/mnt/work/AI/sample-project")
+        self.assertNotEqual(dec_bm.provenance, Provenance.GREENLIST)
+        self.assertEqual(len(probe_bm.calls), 1)
+        self.assertHardLaw("rg --hostname-bin ./evil.sh foo .", DecisionKind.FORCE_ASK, "exec:rg-pre")
+        # 4. Pathological brace tokens must parse in linear time (zero ReDoS)
+        import time
+        t0 = time.monotonic()
+        dec_braces, _, _ = self._probe("echo " + "{," * 5000, cwd="/mnt/work/AI/sample-project")
+        self.assertLess(time.monotonic() - t0, 1.0, "Pathological brace input triggered slow regex/parse")
+        self.assertEqual(dec_braces.decision, DecisionKind.ALLOW)
 
     def test_new_file_under_symlinked_sensitive_dir_caught(self) -> None:
         with tempfile.TemporaryDirectory() as td:

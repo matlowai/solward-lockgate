@@ -284,8 +284,13 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
             finally:
                 if proc.stdin:
                     proc.stdin.close()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
                 if proc.poll() is None:
                     proc.kill()
+                    proc.wait(timeout=5)
             self.assertEqual(proc.returncode, 0)
             parsed = json.loads(out)
             self.assertEqual(parsed["decision"], "force_ask")
@@ -320,6 +325,30 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0)
         self.assertEqual(json.loads(p.stdout), {"decision": "allow"})
+
+    def test_import_guard_emits_fail_closed_exit_0_on_broken_module(self) -> None:
+        """Mythos sign-off #3: prove broken internal import in hook mode emits force_ask exit 0 (no NameError!)."""
+        with tempfile.TemporaryDirectory() as td:
+            # Shadow `lockgate.composition` with a broken module before real `src`
+            pkg = Path(td) / "lockgate"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text("__version__ = '0.3.1'\n", encoding="utf-8")
+            (pkg / "composition.py").write_text("raise RuntimeError('simulated broken module')\n", encoding="utf-8")
+            # Copy cli.py into shadowed package so its top-level import hits broken composition.py
+            (pkg / "cli.py").write_text((REPO_ROOT / "src/lockgate/cli.py").read_text(encoding="utf-8"), encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH=td)
+            p = subprocess.run(
+                [sys.executable, "-m", "lockgate.cli", "hook", "--host", "agy"],
+                input="{}",
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p.returncode, 0, f"stderr={p.stderr}")
+            parsed = json.loads(p.stdout)
+            self.assertEqual(parsed["decision"], "force_ask")
+            self.assertIn("import", parsed["reason"].lower())
 
 
 class TestHarvestReplayAndSuggest(unittest.TestCase):

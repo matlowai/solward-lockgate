@@ -1,4 +1,4 @@
-# solward-lockgate default policy contract (v0.3.0 — Astra + Mythos B1-B9 hardened).
+# solward-lockgate default policy contract (v0.3.1 — Mythos CONDITIONAL-GO sign-off hardened).
 #
 # CONFIG REGIME (Solward discipline):
 #   - Every tunable lives here; there are ZERO hidden code defaults.
@@ -7,7 +7,7 @@
 #   - Bump policy_version whenever you change rules so receipts remain diffable.
 
 schema_version = 1
-policy_version = "0.3.0"
+policy_version = "0.3.1"
 
 [engine]
 max_recursion_depth = 6

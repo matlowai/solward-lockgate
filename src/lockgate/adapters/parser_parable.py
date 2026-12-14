@@ -39,8 +39,36 @@ _SHELL_OPT_WITH_ARG = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-fil
 _PYTHON_RE = re.compile(r"^python(\d+(\.\d+)?)?$")
 _DYNAMIC_EXPANSION_RE = re.compile(r"\$\(|`|\$\(\(")
 _GLOB_CHARS_RE = re.compile(r"[*?\[\]{}]")
-_BRACE_EXPANSION_RE = re.compile(r"\{[^}]*(?:,|\.\.)[^}]*\}")
 _MAX_EMBEDDED_EXTRACTIONS = 8
+
+
+def _has_brace_expansion(text: str) -> bool:
+    """Linear O(n) detector for bash brace expansion (`{a,b}`, `{1..5}`, nested) — zero ReDoS."""
+    if "{" not in text or "}" not in text:
+        return False
+    stack: list[bool] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "{":
+            stack.append(False)
+        elif ch == ",":
+            if stack:
+                stack[-1] = True
+        elif ch == "." and i + 1 < n and text[i + 1] == ".":
+            if stack:
+                stack[-1] = True
+            i += 2
+            continue
+        elif ch == "}":
+            if stack and stack.pop():
+                return True
+        i += 1
+    return False
 
 _SIMPLE_WRAPPERS = frozenset(
     {
@@ -588,7 +616,7 @@ class ParableParserAdapter:
             for raw_t in cmd_raw:
                 is_single_quoted = len(raw_t) >= 2 and raw_t[0] == "'" and raw_t[-1] == "'" and "'" not in raw_t[1:-1]
                 is_double_quoted = len(raw_t) >= 2 and raw_t[0] == '"' and raw_t[-1] == '"' and '"' not in raw_t[1:-1]
-                if not is_single_quoted and not is_double_quoted and _BRACE_EXPANSION_RE.search(raw_t):
+                if not is_single_quoted and not is_double_quoted and _has_brace_expansion(raw_t):
                     uncertainties.append(ParseUncertainty("brace_expansion", f"Unquoted brace expansion: {raw_t[:80]}"))
 
             # Record path accesses for non-flag args (and key=val args) with current effective_cwd

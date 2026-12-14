@@ -414,18 +414,23 @@ class DeterministicLawEngine:
                 violated_cmd_indices.add(idx)
                 violations.extend(cmd_viols)
 
-        # 3e. Inspect ALL PathAccessFacts (including INPUT redirects `< .env`, output redirects `> .env`, post-`cd` paths!)
+        # 3e. Inspect ALL PathAccessFacts against BOTH effective_cwd AND initial action.cwd
+        #     (fixes Mythos #1: failed/skipped `cd /nonexistent; cat .ssh/id_ed25519` desync!).
         for pa in fact.path_accesses:
             if pa.access_kind == "arg" and pa.command_exe in _TEXT_ONLY_COMMANDS:
                 continue
-            eff_cwd = pa.effective_cwd or action.cwd
-            hit = _matches_sensitive_path(
-                pa.raw_path,
-                self._cfg.laws.sensitive_paths,
-                self._cfg.laws.env_benign_suffixes,
-                eff_cwd,
-                resolve_fs=self._resolve_fs,
-            )
+            cwds_to_check = tuple(dict.fromkeys(c for c in (pa.effective_cwd, action.cwd) if c)) or ("",)
+            hit = None
+            for check_cwd in cwds_to_check:
+                hit = _matches_sensitive_path(
+                    pa.raw_path,
+                    self._cfg.laws.sensitive_paths,
+                    self._cfg.laws.env_benign_suffixes,
+                    check_cwd,
+                    resolve_fs=self._resolve_fs,
+                )
+                if hit:
+                    break
             if hit:
                 rule = "path:sensitive-redirect" if pa.access_kind.startswith("redirect_") else "path:sensitive-command-arg"
                 violations.append(
@@ -442,13 +447,17 @@ class DeterministicLawEngine:
                 or (pa.access_kind == "arg" and pa.command_exe in _MUTATING_PATH_COMMANDS)
                 or (pa.access_kind == "arg" and pa.raw_path.startswith(_WRITE_OUTPUT_FLAG_PREFIXES))
             ):
-                wp_hit = _matches_sensitive_path(
-                    pa.raw_path,
-                    self._cfg.laws.write_protected_paths,
-                    self._cfg.laws.env_benign_suffixes,
-                    eff_cwd,
-                    resolve_fs=self._resolve_fs,
-                )
+                wp_hit = None
+                for check_cwd in cwds_to_check:
+                    wp_hit = _matches_sensitive_path(
+                        pa.raw_path,
+                        self._cfg.laws.write_protected_paths,
+                        self._cfg.laws.env_benign_suffixes,
+                        check_cwd,
+                        resolve_fs=self._resolve_fs,
+                    )
+                    if wp_hit:
+                        break
                 if wp_hit:
                     violations.append(
                         LawViolation(
@@ -717,12 +726,14 @@ class DeterministicLawEngine:
                             command_index=cmd_index,
                         )
                     )
-        elif exe == "rg" and any(t == "--pre" or t.startswith("--pre=") for t in args):
+        elif exe == "rg" and any(
+            t in {"--pre", "--hostname-bin"} or t.startswith(("--pre=", "--hostname-bin=")) for t in args
+        ):
             out.append(
                 LawViolation(
                     outcome=LawOutcome.FORCE_ASK,
                     rule_id="exec:rg-pre",
-                    reason="rg --pre executes an arbitrary preprocessor command.",
+                    reason="rg --pre / --hostname-bin executes an arbitrary external command.",
                     non_overridable=True,
                     matched_command=" ".join(toks[:5]),
                     command_index=cmd_index,
@@ -742,26 +753,49 @@ class DeterministicLawEngine:
                     )
                 )
 
-        # Catch recursive/broad grep/rg/find scanning ANY ancestor of a sensitive path (Mythos B5: `/home`, `/mnt`, `~`, `/`)!
-        if exe in {"grep", "egrep", "fgrep", "rg", "find"}:
-            eff_cwd = cmd.effective_cwd or default_cwd
-            # For grep/egrep/fgrep/rg: first non-flag arg is the search pattern unless -e/-f used; paths follow (or check all non-flag args for path-like ancestors).
-            for t in args:
-                if t.startswith("-"):
-                    continue
-                if t in {"~", "~/", "$HOME", "${HOME}"} or t.startswith(("/", "~/")):
-                    anc_hit = _is_ancestor_of_sensitive(t, self._cfg.laws.sensitive_paths, eff_cwd)
-                    if anc_hit:
-                        out.append(
-                            LawViolation(
-                                outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
-                                rule_id="path:sensitive-ancestor-scan",
-                                reason=f"{self._cfg.laws.sensitive_path_reason} ({exe} scans ancestor '{t}' of protected '{anc_hit}')",
-                                non_overridable=True,
-                                matched_command=" ".join(toks[:5]),
-                                command_index=cmd_index,
+        # Catch recursive/broad grep/rg/find/diff scanning ANY ancestor of a sensitive path
+        # (absolute, `~`, relative `.`/`..`, OR implicit cwd when run with no explicit path — Mythos #2!).
+        if exe in {"grep", "egrep", "fgrep", "rg", "find", "diff"}:
+            cwds_to_check = tuple(dict.fromkeys(c for c in (cmd.effective_cwd, default_cwd) if c)) or ("",)
+            is_recursive_grep = exe in {"grep", "egrep", "fgrep"} and any(
+                t in {"--recursive", "--dereference-recursive"}
+                or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
+                for t in args
+            )
+            is_recursive_diff = exe == "diff" and any(
+                t == "--recursive" or (t.startswith("-") and not t.startswith("--") and "r" in t[1:])
+                for t in args
+            )
+            scans_dirs = exe in {"rg", "find"} or is_recursive_grep or is_recursive_diff
+            if scans_dirs:
+                non_flag_args = [t for t in args if not t.startswith("-")]
+                # For grep/rg, first positional is pattern unless `-e`/`-f` is used; remaining are paths (or implicit `.`).
+                if exe in {"grep", "egrep", "fgrep", "rg"}:
+                    has_explicit_pat = any(t in {"-e", "-f", "--regexp", "--file"} or t.startswith(("--regexp=", "--file=")) for t in args)
+                    path_candidates = non_flag_args if has_explicit_pat else non_flag_args[1:]
+                else:
+                    path_candidates = non_flag_args
+                if not path_candidates:
+                    path_candidates = ["."]
+
+                anc_found = False
+                for t in path_candidates:
+                    for check_cwd in cwds_to_check:
+                        anc_hit = _is_ancestor_of_sensitive(t, self._cfg.laws.sensitive_paths, check_cwd)
+                        if anc_hit:
+                            out.append(
+                                LawViolation(
+                                    outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
+                                    rule_id="path:sensitive-ancestor-scan",
+                                    reason=f"{self._cfg.laws.sensitive_path_reason} ({exe} scans ancestor '{t}' of protected '{anc_hit}')",
+                                    non_overridable=True,
+                                    matched_command=" ".join(toks[:5]),
+                                    command_index=cmd_index,
+                                )
                             )
-                        )
+                            anc_found = True
+                            break
+                    if anc_found:
                         break
 
         return out
@@ -1355,7 +1389,9 @@ class DeterministicLawEngine:
 
         # 1. Pure read-only simple commands
         if exe in self._simple_set:
-            if exe == "rg" and any(t == "--pre" or t.startswith("--pre=") for t in args):
+            if exe == "rg" and any(
+                t in {"--pre", "--hostname-bin"} or t.startswith(("--pre=", "--hostname-bin=")) for t in args
+            ):
                 return False
             return True
 
@@ -1380,15 +1416,23 @@ class DeterministicLawEngine:
             if config_overrides or subcmd not in self._safe_git_set:
                 return False
             if subcmd == "branch":
-                unsafe_long = {"--force", "--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream", "--edit-description"}
-                unsafe_short_chars = set("dDmMcCf")
+                # Strict allowlist of read-only flags eliminates all unique-prefix/combined mutating flag tricks!
+                safe_long = {"--all", "--remotes", "--list", "--verbose", "--show-current", "--merged", "--no-merged", "--contains", "--no-contains", "--no-color", "--color", "--abbrev"}
+                safe_long_prefixes = ("--sort=", "--format=", "--color=", "--abbrev=", "--column", "--no-column")
+                safe_short_chars = set("arlv")
+                is_list_mode = False
                 for t in sub_args:
-                    if t in unsafe_long or any(t.startswith(u + "=") for u in unsafe_long):
-                        return False
-                    # FIX Mythos P1-4: check every character of combined short flags (catches `-Mq`, `-Df`)!
-                    if t.startswith("-") and not t.startswith("--") and any(ch in unsafe_short_chars for ch in t[1:]):
-                        return False
-                is_list_mode = any(t in {"-l", "--list", "-a", "--all", "-r", "--remotes", "--show-current"} for t in sub_args)
+                    if t.startswith("--"):
+                        if t in {"--list", "--all", "--remotes", "--show-current"}:
+                            is_list_mode = True
+                        if t not in safe_long and not t.startswith(safe_long_prefixes):
+                            return False
+                    elif t.startswith("-") and len(t) > 1:
+                        chars = set(t[1:])
+                        if not chars.issubset(safe_short_chars):
+                            return False
+                        if chars & {"l", "a", "r"}:
+                            is_list_mode = True
                 positionals = [t for t in sub_args if not t.startswith("-")]
                 if positionals and not is_list_mode:
                     return False
