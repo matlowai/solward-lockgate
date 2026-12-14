@@ -545,6 +545,8 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
                 "git rebase -ix 'id' main",
                 "git rebase --exe=true main",
                 "git rebase -s evil main",
+                "git rebase -r main",
+                "git rebase -X ours main",
             ):
                 with self.subTest(cmd=launder):
                     dec_l, _ = eng.evaluate_action(

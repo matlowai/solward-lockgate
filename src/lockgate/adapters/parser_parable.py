@@ -178,14 +178,13 @@ def _normalize_executable(raw_token: str) -> tuple[str, str]:
 
 
 def _is_fd_dup(op: str, target: str) -> bool:
-    """FIX Astra v0.5.0 Blocker #2: `echo ok > '&1'` creates literal file `&1` in Bash!
-    ONLY unquoted targets with `>&` / `<&` operators are file-descriptor duplications."""
-    if not op.endswith((">&", "<&")):
-        return False
+    """Distinguish genuine unquoted `2>&1` / `>&2` / `2>&-` from quoted literal filenames `> '&1'`!"""
     if "'" in target or '"' in target or "\\" in target:
         return False
     clean = target.strip()
-    return clean.isdigit() or clean == "-"
+    if _FD_DUP_TARGET_RE.match(clean):
+        return True
+    return op.endswith((">&", "<&")) and (clean.isdigit() or clean == "-")
 
 
 def _inspect_python_source(source: str) -> PythonScriptFact:
@@ -730,6 +729,9 @@ class ParableParserAdapter:
                         continue
                     if _is_fd_dup(op, target_val):
                         continue
+                    is_single_q_redir = len(target_val) >= 2 and target_val[0] == "'" and target_val[-1] == "'" and "'" not in target_val[1:-1]
+                    if not is_single_q_redir and _TILDE_DIR_RE.search(target_val):
+                        uncertainties.append(ParseUncertainty("tilde_dir_expansion", f"Tilde dir-stack redirect: {target_val[:80]}"))
                     is_dyn = "$" in target_val or "`" in target_val or bool(_GLOB_CHARS_RE.search(unquoted_target))
                     cwds_snap = tuple(possible_cwds)
                     if ">" in op:
@@ -809,15 +811,15 @@ class ParableParserAdapter:
                 if not is_single_quoted and _TILDE_DIR_RE.search(raw_t):
                     uncertainties.append(ParseUncertainty("tilde_dir_expansion", f"Tilde dir-stack expansion: {raw_t[:80]}"))
 
-            # FIX Mythos v0.5.0 lower-priority #1: `test -v 'a[$(rm -rf ./src)]'` evaluates quoted subscript arithmetically!
-            if exe in {"test", "["}:
+            # FIX Mythos v0.5.0/v0.5.1: Bash builtins that evaluate quoted array subscripts arithmetically!
+            if exe in {"test", "[", "let", "printf", "read", "declare", "typeset"}:
                 for raw_t in cmd_raw[1:]:
                     if _DYNAMIC_EXPANSION_RE.search(raw_t) or _NOFORK_CMDSUB_RE.search(raw_t):
-                        uncertainties.append(ParseUncertainty("test_dynamic_operand", raw_t[:80]))
+                        uncertainties.append(ParseUncertainty("builtin_dynamic_operand", raw_t[:80]))
                         if _DYNAMIC_EXPANSION_RE.search(raw_t):
-                            _extract_embedded_cmdsubs(raw_t, depth + 1, "test")
+                            _extract_embedded_cmdsubs(raw_t, depth + 1, exe)
                         if _NOFORK_CMDSUB_RE.search(raw_t):
-                            _extract_nofork_cmdsubs(raw_t, depth + 1, "test")
+                            _extract_nofork_cmdsubs(raw_t, depth + 1, exe)
 
             # Record path accesses for non-flag args (and key=val args) with ALL possible cwds (fixes Astra P0-B!)
             cwds_snap = tuple(possible_cwds)
@@ -1140,14 +1142,16 @@ class ParableParserAdapter:
                 for w in (loop_words[:32] if loop_overflow else loop_words):
                     if not loop_overflow:
                         walk_word_parts(w, depth)
-                if loop_overflow:
-                    # Temporarily cap counter to allow inspecting up to 64 nodes of loop body for DENY laws!
-                    node_counter[0] = min(node_counter[0], self._max_nodes - 64)
+                # Always preserve at least 64 nodes of budget to inspect loop body for DENY laws
+                # (covers both 2,060-word overflow AND 2,047-word near-boundary loops!).
+                saved_counter = node_counter[0]
+                if node_counter[0] > self._max_nodes - 64:
+                    node_counter[0] = max(0, self._max_nodes - 64)
                 for field_name in ("condition", "body"):
                     for sub in _as_nodes(getattr(node, field_name, None)):
                         walk_node(sub, depth + 1, kind, pipe_id)
-                if loop_overflow:
-                    node_counter[0] = self._max_nodes + 1
+                if saved_counter > self._max_nodes:
+                    node_counter[0] = saved_counter
                 walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
             elif kind == "for-arith":
                 has_compound_construct[0] = True

@@ -7,7 +7,7 @@
 #   - Bump policy_version whenever you change rules so receipts remain diffable.
 
 schema_version = 1
-policy_version = "0.5.1"
+policy_version = "0.5.2"
 
 [engine]
 max_recursion_depth = 6

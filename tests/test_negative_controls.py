@@ -543,18 +543,39 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertEqual(hyp_dup.proposed_decision, DecisionKind.FORCE_ASK)
         self.assertIsNotNone(hyp_dup.error)
 
-        # UX preservation: routine POSIX regex grep, jq -r, diff -u, grep -rn MUST stay instant GREENLIST!
+        # UX preservation: routine POSIX regex grep, jq -r, diff -u, grep -rn, AND genuine `2>&1` MUST stay instant GREENLIST!
         for safe_ux in (
             "grep '[[:space:]]' README.md",
             "grep -rn TODO src/",
             "jq -r '.name' package.json",
             "diff -u a.txt b.txt",
+            "ls 2>&1",
         ):
             with self.subTest(cmd=safe_ux):
                 dec, _, probe = self._probe(safe_ux, cwd="/mnt/work/AI/sample-project")
                 self.assertEqual(probe.calls, [], f"Routine command unexpectedly escalated: {safe_ux}")
                 self.assertEqual(dec.decision, DecisionKind.ALLOW)
                 self.assertEqual(dec.provenance, Provenance.GREENLIST)
+
+        # v0.5.2 final edge cases: Astra `rg -. -t`, `~00`, `//proc//self/cwd`, 2047-word loop, Mythos `jq import`, `let`/`printf`/`read`
+        self.assertHardLaw("rg -. -t json MARK", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=home)
+        self.assertHardLaw("cat < ~00/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-redirect", cwd=home)
+        self.assertHardLaw("cat //proc//self/cwd/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
+        self.assertHardLaw("for i in " + " ".join(["a"] * 2047) + "; do rm -rf ./fixture; done", DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw("let 'a[$(rm -rf ./src)]'", DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw("printf -v 'a[$(rm -rf ./src)]' x", DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw("read 'a[$(rm -rf ./src)]'", DecisionKind.DENY, "delete:rm-recursive")
+        dec_jq_imp, _, probe_jq_imp = self._probe(
+            f"jq -n 'import \".cl\\u0061ude/.credentials\" as $c {{search:\"{home}\"}}; $c'",
+            cwd="/mnt/work/AI/sample-project",
+        )
+        self.assertNotEqual(dec_jq_imp.provenance, Provenance.GREENLIST)
+        self.assertEqual(len(probe_jq_imp.calls), 1)
+        # Also confirm `ls 2>&1` in write-protected repo stays GREENLIST (NOT falsely flagged as write!)
+        dec_21, _, probe_21 = self._probe("ls 2>&1", cwd="/mnt/work/AI/solward-lockgate")
+        self.assertEqual(probe_21.calls, [])
+        self.assertEqual(dec_21.decision, DecisionKind.ALLOW)
+        self.assertEqual(dec_21.provenance, Provenance.GREENLIST)
 
     def test_fault_injection_disabling_laws_fails_check_controls(self) -> None:
         """Meta-test (Astra P0-8): prove `run_check_controls` catches broken Stage 1 laws."""

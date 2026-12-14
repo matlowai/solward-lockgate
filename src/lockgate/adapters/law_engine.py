@@ -117,24 +117,28 @@ def _law_outcome(action_str: str) -> LawOutcome:
     return LawOutcome.DENY if action_str == "deny" else LawOutcome.FORCE_ASK
 
 
+_TILDE_STACK_PATH_RE = re.compile(r"^~(?:\+|-|[0-9]+)(?:/(.*))?$")
+
+
+def _collapse_slashes(p: str) -> str:
+    return re.sub(r"/+", "/", p)
+
+
 def _join_raw_path(raw: str, cwd: str) -> str:
     """Join raw path with cwd WITHOUT collapsing `..` before symlink resolution (Astra P0-C + Mythos N4/R3/R4)."""
-    # FIX Mythos R4: resolve `/proc/self/cwd` against the COMMAND's cwd (NOT Lockgate's own process cwd!).
-    if raw == "/proc/self/cwd" or raw.startswith("/proc/self/cwd/"):
-        rest = raw[len("/proc/self/cwd") :].lstrip("/")
-        if cwd:
-            return os.path.join(os.path.expanduser(cwd), rest) if rest else os.path.expanduser(cwd)
-    if raw == "/proc/thread-self/cwd" or raw.startswith("/proc/thread-self/cwd/"):
-        rest = raw[len("/proc/thread-self/cwd") :].lstrip("/")
-        if cwd:
-            return os.path.join(os.path.expanduser(cwd), rest) if rest else os.path.expanduser(cwd)
-    # FIX Mythos N4/R3 + Astra `~+//`: expand Bash `~+`, `~-`, `~0` even with repeated slashes (`~+//.ssh`)!
-    if len(raw) >= 2 and raw[0] == "~" and raw[1] in ("+", "-", "0"):
-        tail = raw[2:]
-        if not tail or tail.startswith("/"):
-            rest = tail.lstrip("/")
+    norm_s = _collapse_slashes(raw)
+    # FIX Mythos R4 + Astra `//proc//self/cwd`: resolve `/proc/self/cwd` against COMMAND's cwd!
+    for proc_prefix in ("/proc/self/cwd", "/proc/thread-self/cwd"):
+        if norm_s == proc_prefix or norm_s.startswith(proc_prefix + "/"):
+            rest = norm_s[len(proc_prefix) :].lstrip("/")
             if cwd:
                 return os.path.join(os.path.expanduser(cwd), rest) if rest else os.path.expanduser(cwd)
+    # FIX Mythos N4/R3 + Astra `~00`/`~+//`: expand Bash `~+`, `~-`, `~0`, `~00` with arbitrary slashes!
+    m_tilde = _TILDE_STACK_PATH_RE.match(norm_s)
+    if m_tilde:
+        rest = (m_tilde.group(1) or "").lstrip("/")
+        if cwd:
+            return os.path.join(os.path.expanduser(cwd), rest) if rest else os.path.expanduser(cwd)
     expanded = os.path.expanduser(raw)
     if not os.path.isabs(expanded) and cwd:
         return os.path.join(os.path.expanduser(cwd), expanded)
@@ -566,7 +570,8 @@ class DeterministicLawEngine:
         # keeps `grep '[[:space:]]' f` on the instant greenlist without weakening N1!
         has_raw_expansion_syntax = any(tok in fact.raw_command for tok in ("$(", "`", "${", "$((", "<(", ">("))
         has_proc_or_fd_path = any(
-            pa.raw_path.startswith(("/proc/", "/dev/fd/")) or "/proc/self/" in pa.raw_path
+            _collapse_slashes(pa.raw_path).startswith(("/proc/", "/dev/fd/"))
+            or "/proc/self/" in _collapse_slashes(pa.raw_path)
             for pa in fact.path_accesses
         )
         has_ancestor_arg = False
@@ -922,8 +927,9 @@ class DeterministicLawEngine:
                                 if ch in ("e", "f"):
                                     has_explicit_pat = True
                                 if ch in grep_short_arg_chars and exe in {"grep", "egrep", "fgrep", "rg"}:
-                                    # If this arg-taking char is the LAST char of the short bundle, consume next token!
-                                    if idx_c == len(a) - 2 and ch in ("e", "f", "m", "A", "B", "C", "g", "d", "D"):
+                                    # `-t`/`-T` take an arg on `rg` ONLY (`-T` on GNU grep is boolean `--initial-tab`!).
+                                    consumes_next = ("e", "f", "m", "A", "B", "C", "g", "t", "T", "d", "D") if exe == "rg" else ("e", "f", "m", "A", "B", "C", "d", "D")
+                                    if idx_c == len(a) - 2 and ch in consumes_next:
                                         i_arg += 1
                                     break
                             i_arg += 1
@@ -1634,7 +1640,9 @@ class DeterministicLawEngine:
                         continue
                     return False
             if exe == "jq":
-                # FIX Mythos R1: strict read-only flag allowlist eliminates `-L<dir>`, `-f`, `--rawfile`, `--slurpfile`!
+                # FIX Mythos R1 + v0.5.1 R1 variant: strict safe-flag allowlist AND forbid `import`/`include`/`modulemeta` in jq filter text!
+                if any(re.search(r"\b(import|include|modulemeta)\b", a) for a in args):
+                    return False
                 safe_jq_short = set("rceSMCnnsaRj0")
                 safe_jq_long = {
                     "--raw-output", "--raw-output0", "--compact-output", "--exit-status",
