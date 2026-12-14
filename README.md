@@ -52,4 +52,16 @@ lockgate replay ~/.config/solward-lockgate/receipts.jsonl --policy ./policy.cand
 ```bash
 cd /mnt/work/AI/solward-lockgate
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+PYTHONPATH=src python3 -m lockgate.cli check --policy src/lockgate/policy.default.toml
 ```
+
+## Documentation & Notes
+
+- **Why every piece exists (human-readable rationale, threat model, UX tradeoffs, audit history):** [`docs/DESIGN_RATIONALE.md`](docs/DESIGN_RATIONALE.md)
+- **Coding agent handbook (repo map, hard invariants, non-obvious pitfalls, verify/upgrade commands):** [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md)
+- **Interactive onboarding & policy-tuning skill:** [`skills/lockgate-onboard/SKILL.md`](skills/lockgate-onboard/SKILL.md)
+
+## Host Behavior Note (`agy` vs Claude Code)
+
+- In `agy`, `{"decision": "allow"}` defers to `agy`'s own permission mode, whereas `deny` and `force_ask` enforce unconditionally. To get Claude-Code-style "auto-approve routine dev work, only pause for git rewrites / sensitive paths / deletes", run `agy` in a permissive/auto mode with Lockgate enforcing `deny` + `force_ask` via `~/.gemini/config/hooks.json` (and restart `agy` after editing `hooks.json`).
+- `lockgate init` copies `lockgate-hook-supervisor.sh` (`0700`) outside the venv into `~/.config/solward-lockgate/` so upgrading or recreating the venv never breaks hook startup.
