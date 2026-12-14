@@ -19,9 +19,9 @@ _SECRET_PATTERNS = (
     re.compile(r"(AKIA[0-9A-Z]{16})"),
     re.compile(r"(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"),
     re.compile(r"(Bearer\s+[A-Za-z0-9._-]{16,})", re.IGNORECASE),
-    # FIX Astra P1: redact quoted (`password="secret"`), unquoted (`token=abc`), AND space-separated CLI flags (`--token VALUE`)!
-    re.compile(r"((?:password|passwd|secret|token|api_key|api-key|apikey|access_key|auth_token)\s*[=:]\s*)(?:\"[^\"]+\"|'[^']+'|[^\s'\"&;]+)", re.IGNORECASE),
-    re.compile(r"((?:--(?:password|passwd|secret|token|api-key|api_key|apikey|access-key|auth-token))\s+)(?:\"[^\"]+\"|'[^']+'|[^\s'\"&;]+)", re.IGNORECASE),
+    # FIX Astra P1: redact quoted (`password="secret"`), unquoted (`--access-key=abc`), AND space-separated CLI flags (`--token VALUE`)!
+    re.compile(r"((?:password|passwd|secret|secret[-_]key|token|api[-_]key|apikey|access[-_]key|auth[-_]token)\s*[=:]\s*)(?:\"[^\"]+\"|'[^']+'|[^\s'\"&;]+)", re.IGNORECASE),
+    re.compile(r"((?:--(?:password|passwd|secret|secret[-_]key|token|api[-_]key|apikey|access[-_]key|auth[-_]token))\s+)(?:\"[^\"]+\"|'[^']+'|[^\s'\"&;]+)", re.IGNORECASE),
 )
 
 

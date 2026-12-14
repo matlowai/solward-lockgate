@@ -493,6 +493,69 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertEqual(hyp_bad.proposed_decision, DecisionKind.FORCE_ASK)
         self.assertIsNotNone(hyp_bad.error)
 
+    def test_v051_final_edge_cases_and_ux_preservation(self) -> None:
+        """Close Astra v0.5.0 Blockers #1-#5, Mythos R1-R4, regressions, AND verify UX greenlist preservation."""
+        home = os.path.expanduser("~")
+        # Astra Blocker #1: implicit recursive grep forms
+        for cmd_g in ("grep -drecurse MARK", "grep --dir=recurse MARK", "grep -r --group-separator X MARK"):
+            with self.subTest(cmd=cmd_g):
+                self.assertHardLaw(cmd_g, DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=home)
+
+        # Astra Blocker #2: quoted fd-dup (`echo ok > '&1'`) is a literal file write, NOT fd-dup!
+        self.assertHardLaw("echo ok > '&1'", DecisionKind.FORCE_ASK, "path:write-protected", cwd="/mnt/work/AI/solward-lockgate")
+        dec_qfd, _, probe_qfd = self._probe("echo ok > '&1'", cwd="/mnt/work/AI/sample-project")
+        self.assertNotEqual(dec_qfd.provenance, Provenance.GREENLIST)
+        self.assertEqual(len(probe_qfd.calls), 1)
+
+        # Astra Blocker #3: two v0.5.0 regressions (`os.open` + oversized `for` loop with `rm -rf` body)
+        self.assertHardLaw(
+            "python3 -c \"import os; os.open('file.log', os.O_WRONLY | os.O_CREAT)\"",
+            DecisionKind.FORCE_ASK,
+            "path:write-protected",
+            cwd="/mnt/work/AI/solward-lockgate",
+        )
+        self.assertHardLaw(
+            "for i in " + " ".join(["a"] * 2060) + "; do rm -rf ./fixture; done",
+            DecisionKind.DENY,
+            "delete:rm-recursive",
+        )
+
+        # Mythos R1-R4 + Astra remaining gaps
+        self.assertHardLaw(f"jq -L{home}/.claude -n 'import \".credentials\" as $c; $c'", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw(f"diff -rN --from-fi={home} /var/empty", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("cat ~0/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
+        self.assertHardLaw("cat ~+//.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
+        self.assertHardLaw("cat /proc/self/cwd/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
+        self.assertHardLaw("test -v 'a[$(rm -rf ./src)]'", DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw("echo ${x:-${ rm -rf ./src; }}", DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw("git branch --mo a b", DecisionKind.FORCE_ASK, "git:branch-force")
+        self.assertHardLaw("git branch --de old", DecisionKind.FORCE_ASK, "git:branch-force")
+        self.assertHardLaw(
+            "for i in 1 2; do ruff check --output-file report.txt; cd /mnt/work/AI/solward-lockgate; done",
+            DecisionKind.FORCE_ASK,
+            "path:write-protected",
+            cwd="/mnt/work/AI/sample-project",
+        )
+
+        # Duplicate JSON key in judge envelope MUST be rejected
+        dup_json = '{"type":"result","subtype":"success","is_error":true,"is_error":false,"structured_output":{"decision":"allow","confidence":0.9,"reason":"ok"}}'
+        hyp_dup = parse_strict_judge_response(dup_json, "claude:opus:low", 1.0, expected_provider="claude_cli")
+        self.assertEqual(hyp_dup.proposed_decision, DecisionKind.FORCE_ASK)
+        self.assertIsNotNone(hyp_dup.error)
+
+        # UX preservation: routine POSIX regex grep, jq -r, diff -u, grep -rn MUST stay instant GREENLIST!
+        for safe_ux in (
+            "grep '[[:space:]]' README.md",
+            "grep -rn TODO src/",
+            "jq -r '.name' package.json",
+            "diff -u a.txt b.txt",
+        ):
+            with self.subTest(cmd=safe_ux):
+                dec, _, probe = self._probe(safe_ux, cwd="/mnt/work/AI/sample-project")
+                self.assertEqual(probe.calls, [], f"Routine command unexpectedly escalated: {safe_ux}")
+                self.assertEqual(dec.decision, DecisionKind.ALLOW)
+                self.assertEqual(dec.provenance, Provenance.GREENLIST)
+
     def test_fault_injection_disabling_laws_fails_check_controls(self) -> None:
         """Meta-test (Astra P0-8): prove `run_check_controls` catches broken Stage 1 laws."""
         ok, _ = run_check_controls(policy_path=DEFAULT_POLICY)

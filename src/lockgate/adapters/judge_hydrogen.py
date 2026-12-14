@@ -104,11 +104,19 @@ def parse_strict_judge_response(
             error=err_code,
         )
 
+    def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out_d: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out_d:
+                raise ValueError(f"Duplicate JSON key: {k!r}")
+            out_d[k] = v
+        return out_d
+
     raw = stdout_text.strip()
     if not raw:
         return fail("empty_output", "Empty judge output")
     try:
-        outer = json.loads(raw)
+        outer = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
     except Exception as exc:
         return fail("invalid_json", f"Unparseable judge JSON ({exc})")
     if not isinstance(outer, dict):

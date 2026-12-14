@@ -25,14 +25,14 @@ from lockgate.types import ActionKind, DecisionKind, Provenance, ToolAction
 _NEVER_SUGGEST_EXES = frozenset(
     {
         "rm", "mv", "cp", "rsync", "dd", "shred", "chmod", "chown", "ln", "mkdir", "rmdir", "install", "tee",
-        "sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "eval", "exec", "sudo", "env", "xargs", "find",
-        "python", "python3", "pypy", "pypy3", "pytest", "py.test", "unittest", "tox", "nox", "node", "nodejs", "bun", "deno", "perl", "ruby", "php", "lua",
+        "sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "csh", "tcsh", "pwsh", "busybox", "eval", "exec", "sudo", "env", "xargs", "find",
+        "python", "python3", "ipython", "ipython3", "pypy", "pypy3", "pytest", "py.test", "unittest", "tox", "nox", "node", "nodejs", "bun", "deno", "perl", "ruby", "php", "lua",
         "make", "just", "cmake", "ninja", "cargo", "go", "rustc", "gcc", "clang", "cc",
         "curl", "wget", "ssh", "scp", "sftp", "nc", "ncat", "docker", "podman", "kubectl", "terraform",
-        "uv", "uvx", "npm", "pnpm", "yarn", "npx", "pip", "pip3", "pipx", "poetry", "pdm", "hatch", "rye", "git", "sed", "awk", "tar", "sqlite3", "duckdb",
+        "uv", "uvx", "npm", "pnpm", "yarn", "npx", "pip", "pip3", "pipx", "poetry", "pdm", "hatch", "rye", "git", "sed", "awk", "gawk", "mawk", "nawk", "tar", "sqlite3", "duckdb",
     }
 )
-_VERSIONED_INTERP_RE = re.compile(r"^(python|pypy|node|nodejs|ruby|perl|php|lua|gcc|clang|pytest|py\.test)\d*(\.\d+)*$")
+_VERSIONED_INTERP_RE = re.compile(r"^(i?python|pypy|node|nodejs|ruby|perl|php|lua|gcc|clang|pytest|py\.test)\d*(\.\d+)*$")
 
 
 def _is_unsafe_suggest_exe(raw_exe: str) -> bool:

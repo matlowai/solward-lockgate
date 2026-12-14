@@ -167,6 +167,16 @@ class AgyHostAdapter:
                 )
             # Only exact y/n/yes/no confirmations stay passthrough; ALL other non-empty input is inspected as shell!
             if inp.strip().lower() not in _SAFE_INTERACTIVE_CONFIRMATIONS and inp.strip():
+                if not cwd:
+                    return ToolAction(
+                        host=self.host_name,
+                        tool_name=tool_name,
+                        kind=ActionKind.SHELL_COMMAND,
+                        command_line=inp,
+                        cwd="",
+                        schema_error="manage_task send_input shell input missing required absolute cwd",
+                        raw_args=args,
+                    )
                 return ToolAction(
                     host=self.host_name,
                     tool_name=tool_name,
@@ -369,6 +379,17 @@ class PiHostAdapter:
                     cwd=cwd,
                     conversation_id=conv_id,
                     schema_error="pi shell tool missing valid string command",
+                    raw_args=args,
+                )
+            if not cwd:
+                return ToolAction(
+                    host=self.host_name,
+                    tool_name=tool_name or "bash",
+                    kind=ActionKind.SHELL_COMMAND,
+                    command_line=cmd_val,
+                    cwd="",
+                    conversation_id=conv_id,
+                    schema_error="pi shell tool missing required absolute cwd",
                     raw_args=args,
                 )
             return ToolAction(

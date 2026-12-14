@@ -58,6 +58,27 @@ def _summarize_jsonl_line(line: str, max_chars: int, *, redact: bool) -> str | N
     return f"[{role or 'entry'}] {text}"
 
 
+_TRUSTED_TRANSCRIPT_ROOTS = (
+    "~/.gemini",
+    "~/.claude",
+    "~/.pi",
+    "~/.codex",
+)
+
+
+def _is_trusted_transcript_path(p: Path) -> bool:
+    """Restrict transcript reads to trusted local agent session roots (Astra P1-7)."""
+    try:
+        real = os.path.realpath(str(p))
+    except OSError:
+        return False
+    for root in _TRUSTED_TRANSCRIPT_ROOTS:
+        r_real = os.path.realpath(os.path.expanduser(root))
+        if real == r_real or real.startswith(r_real + os.sep):
+            return True
+    return False
+
+
 class TranscriptContextAdapter:
     """Bounded, read-only ContextPort seeking only the tail bytes of `action.transcript_path`."""
 
@@ -68,7 +89,7 @@ class TranscriptContextAdapter:
         recent: list[str] = []
         if self._cfg.include_transcript_tail and action.transcript_path and self._cfg.max_transcript_entries > 0:
             p = Path(action.transcript_path).expanduser()
-            if p.is_file():
+            if p.is_file() and _is_trusted_transcript_path(p):
                 try:
                     size = p.stat().st_size
                     start_pos = max(0, size - self._cfg.max_tail_bytes)

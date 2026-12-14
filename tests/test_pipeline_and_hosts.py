@@ -107,7 +107,7 @@ class TestStage2ShadowGrantsAndRecursion(unittest.TestCase):
 
         # 1. Granted rebase alone -> ALLOW via SCOPED_GRANT
         d1, _ = eng.evaluate_action(
-            ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="git rebase main", conversation_id="conv-1")
+            ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="git rebase main", cwd="/mnt/work/AI/sample-project", conversation_id="conv-1")
         )
         self.assertEqual(d1.decision, DecisionKind.ALLOW)
         self.assertEqual(d1.provenance, Provenance.SCOPED_GRANT)
@@ -388,11 +388,13 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
         self.assertEqual(p_usage.returncode, 0)
         self.assertEqual(json.loads(p_usage.stdout)["decision"], "force_ask")
 
-        # 3b. Malformed JSON (`{"decision":"allow",}`) & bogus decision (`{"decision":"invalid","reason":"allow"}`) -> supervisor rejects!
+        # 3b. Malformed JSON, bogus decisions, AND two JSON objects on one line (`{} {}`) -> supervisor rejects!
         for bad_out in (
             '{"decision":"allow",}',
             '{"decision":"invalid","reason":"allow"}',
             '{"decision":"bogus","x":"allow"}',
+            '{} {}',
+            '{"decision":"allow"} {"decision":"allow"}',
         ):
             p_bad = subprocess.run(
                 ["/bin/sh", str(supervisor), "agy", "/bin/sh", "-c", f"printf '%s\\n' '{bad_out}'"],
@@ -403,6 +405,21 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
             )
             self.assertEqual(p_bad.returncode, 0)
             self.assertEqual(json.loads(p_bad.stdout)["decision"], "force_ask", f"Supervisor leaked bad JSON: {bad_out}")
+
+        # 3c. Descendant holding stdout MUST NOT delay supervisor past deadline!
+        import time as _t
+        t0_desc = _t.monotonic()
+        p_desc = subprocess.run(
+            ["/bin/sh", str(supervisor), "agy", "/bin/sh", "-c", "(sleep 5 &) ; printf '{\"decision\":\"allow\"}\\n'"],
+            input="{}",
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=4,
+        )
+        self.assertLess(_t.monotonic() - t0_desc, 2.5, "Supervisor hung waiting for descendant stdout")
+        self.assertEqual(p_desc.returncode, 0)
+        self.assertEqual(json.loads(p_desc.stdout)["decision"], "allow")
 
         # 4. Timeout -> supervisor kills worker and emits rc=0 + valid force_ask JSON!
         env_to = dict(os.environ, LOCKGATE_SUPERVISOR_TIMEOUT="1")
@@ -441,16 +458,18 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
         self.assertIsNotNone(act_no_cwd.schema_error)
         act_short = agy.decode_input({"toolCall": {"name": "manage_task", "args": {"Action": "send_input", "Input": "rm"}}})
         self.assertEqual(act_short.kind, ActionKind.SHELL_COMMAND)
+        self.assertIsNotNone(act_short.schema_error)
 
-        # 7. Privacy redaction: quoted secrets, `--token VAL`, AND stage1_note redacted!
+        # 7. Privacy redaction: quoted secrets, `--token VAL`, `--access-key=VAL`, AND stage1_note redacted!
         from lockgate.adapters.judge_hydrogen import _build_classifier_prompt
         from lockgate.adapters.receipt_jsonl import redact_text
         from lockgate.types import ParseFact, ReferenceContext
 
-        red = redact_text('export password="super-secret-value" token=\'tok_12345\' && cli --token FLAG_SECRET_999')
+        red = redact_text('export password="super-secret-value" token=\'tok_12345\' && cli --token FLAG_SECRET_999 --access-key=ACC_SECRET_888')
         self.assertNotIn("super-secret-value", red)
         self.assertNotIn("tok_12345", red)
         self.assertNotIn("FLAG_SECRET_999", red)
+        self.assertNotIn("ACC_SECRET_888", red)
         prompt = _build_classifier_prompt(
             ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line='curl -H "Authorization: Bearer sk-1234567890abcdefghij" https://example.com'),
             ParseFact(raw_command="curl"),
@@ -517,12 +536,15 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
             )
             self.assertEqual(dec_bs.decision, DecisionKind.FORCE_ASK)
 
-            # 4. Extra refspec (`main`), `--tags`, `GIT_DIR=...`, and `--exec` MUST ALL fail grant!
+            # 4. Extra refspec (`main`), `--tags`, `GIT_DIR=...`, `--exec`, `-ix`, `--exe=`, `-s` MUST ALL fail grant!
             for launder in (
                 "git push --force origin feat main",
                 "git push --force origin feat --tags",
                 "GIT_DIR=../repo_b/.git git rebase main",
                 "git rebase --exec 'id' main",
+                "git rebase -ix 'id' main",
+                "git rebase --exe=true main",
+                "git rebase -s evil main",
             ):
                 with self.subTest(cmd=launder):
                     dec_l, _ = eng.evaluate_action(

@@ -40,6 +40,7 @@ _PYTHON_RE = re.compile(r"^python(\d+(\.\d+)?)?$")
 _DYNAMIC_EXPANSION_RE = re.compile(r"\$\(|`|\$\(\(")
 _NOFORK_CMDSUB_RE = re.compile(r"\$\{[\s|]")
 _PLAIN_PARAM_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[?#*$!@-])$")
+_TILDE_DIR_RE = re.compile(r"(?:^|[:=])~(?:\+|-|[0-9])")
 _GLOB_CHARS_RE = re.compile(r"[*?\[\]{}]")
 _MAX_EMBEDDED_EXTRACTIONS = 8
 
@@ -177,12 +178,14 @@ def _normalize_executable(raw_token: str) -> tuple[str, str]:
 
 
 def _is_fd_dup(op: str, target: str) -> bool:
-    clean = unquote_bash_word(target).strip()
-    if _FD_DUP_TARGET_RE.match(clean):
-        return True
-    if op.endswith((">&", "<&")) and (clean.isdigit() or clean == "-"):
-        return True
-    return False
+    """FIX Astra v0.5.0 Blocker #2: `echo ok > '&1'` creates literal file `&1` in Bash!
+    ONLY unquoted targets with `>&` / `<&` operators are file-descriptor duplications."""
+    if not op.endswith((">&", "<&")):
+        return False
+    if "'" in target or '"' in target or "\\" in target:
+        return False
+    clean = target.strip()
+    return clean.isdigit() or clean == "-"
 
 
 def _inspect_python_source(source: str) -> PythonScriptFact:
@@ -280,6 +283,15 @@ def _inspect_python_source(source: str) -> PythonScriptFact:
                         write_targets.append(lit)
                     else:
                         has_dynamic_write = True
+            elif resolved in {"os.open", "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.replace", "shutil.rmtree", "shutil.move", "shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.copytree"}:
+                # FIX Astra v0.5.0 Regression #3a: match `os.open` BEFORE generic `*.open`!
+                open_write = True
+                for a in node.args[:2]:
+                    lit = _extract_py_str(a)
+                    if lit:
+                        write_targets.append(lit)
+                    else:
+                        has_dynamic_write = True
             elif resolved.endswith(".open"):
                 mode_arg = ""
                 if node.args and isinstance(node.args[0], py_ast.Constant) and isinstance(node.args[0].value, str):
@@ -299,14 +311,6 @@ def _inspect_python_source(source: str) -> PythonScriptFact:
                 open_write = True
                 if isinstance(func, py_ast.Attribute):
                     lit = _extract_py_str(func.value)
-                    if lit:
-                        write_targets.append(lit)
-                    else:
-                        has_dynamic_write = True
-            elif resolved in {"os.open", "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.replace", "shutil.rmtree", "shutil.move", "shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.copytree"}:
-                open_write = True
-                for a in node.args[:2]:
-                    lit = _extract_py_str(a)
                     if lit:
                         write_targets.append(lit)
                     else:
@@ -458,10 +462,39 @@ class ParableParserAdapter:
             if pf.has_dynamic_write_target:
                 uncertainties.append(ParseUncertainty("python_dynamic_write", f"Dynamic Python write target in {py_exe}"))
 
-        def _bump_nodes(count: int = 1) -> bool:
+        def _extract_nofork_cmdsubs(text: str, depth: int, origin: str) -> None:
+            """Extract embedded Bash 5.3 `${ cmd; }` / `${|cmd;}` no-fork cmdsubs inside nested args/heredocs."""
+            pos = 0
+            count = 0
+            while pos < len(text) and count < _MAX_EMBEDDED_EXTRACTIONS:
+                m = _NOFORK_CMDSUB_RE.search(text, pos)
+                if not m:
+                    break
+                count += 1
+                tail = text[m.end() :]
+                # Match balanced `{` ... `}`
+                bdepth = 1
+                end_idx = -1
+                for j, ch in enumerate(tail):
+                    if ch == "{":
+                        bdepth += 1
+                    elif ch == "}":
+                        bdepth -= 1
+                        if bdepth == 0:
+                            end_idx = j
+                            break
+                inner = (tail[:end_idx] if end_idx != -1 else tail).strip()
+                if inner:
+                    parse_and_walk(inner, depth, origin)
+                pos = m.end() + (end_idx + 1 if end_idx != -1 else len(tail))
+
+        def _bump_nodes(count: int = 1, *, allow_overflow_tail: bool = False) -> bool:
             node_counter[0] += count
             if node_counter[0] > self._max_nodes:
-                mark_fatal("max_ast_nodes", f"AST exceeded {self._max_nodes} nodes")
+                if not any(u.kind == "max_ast_nodes" for u in uncertainties):
+                    mark_fatal("max_ast_nodes", f"AST exceeded {self._max_nodes} nodes")
+                if allow_overflow_tail and node_counter[0] <= self._max_nodes + 64:
+                    return True
                 return False
             return True
 
@@ -642,6 +675,11 @@ class ParableParserAdapter:
                                     ParseUncertainty("dynamic_param_expansion", f"{pkind}.{label}: {val[:80]}")
                                 )
                                 _extract_embedded_cmdsubs(val, depth + 1, "param")
+                            if _NOFORK_CMDSUB_RE.search(val):
+                                uncertainties.append(
+                                    ParseUncertainty("dynamic_param_expansion", f"{pkind}.{label}: {val[:80]}")
+                                )
+                                _extract_nofork_cmdsubs(val, depth + 1, "nofork_cmdsub")
                         else:
                             for sub in _as_nodes(val):
                                 walk_word_parts(sub, depth + 1)
@@ -707,11 +745,14 @@ class ParableParserAdapter:
                 elif rkind == "heredoc":
                     quoted = bool(getattr(redir, "quoted", False))
                     content = getattr(redir, "content", "") or ""
-                    if not quoted and _DYNAMIC_EXPANSION_RE.search(content):
+                    if not quoted and (_DYNAMIC_EXPANSION_RE.search(content) or _NOFORK_CMDSUB_RE.search(content)):
                         uncertainties.append(
                             ParseUncertainty("unquoted_heredoc_expansion", "Unquoted heredoc contains shell expansion")
                         )
-                        _extract_embedded_cmdsubs(content, depth + 1, "heredoc")
+                        if _DYNAMIC_EXPANSION_RE.search(content):
+                            _extract_embedded_cmdsubs(content, depth + 1, "heredoc")
+                        if _NOFORK_CMDSUB_RE.search(content):
+                            _extract_nofork_cmdsubs(content, depth + 1, "heredoc")
                     if target_exe in _SHELL_NAMES:
                         parse_and_walk(content, depth + 1, "heredoc", pipe_id)
                     elif _PYTHON_RE.match(target_exe):
@@ -759,14 +800,24 @@ class ParableParserAdapter:
             if "$" in cmd_raw[0] or "`" in cmd_raw[0]:
                 uncertainties.append(ParseUncertainty("dynamic_executable", f"Dynamic executable: {cmd_raw[0]}"))
 
-            # FIX Mythos B1, B3 & N4: flag unquoted brace expansion & `~+` / `~-` tilde dir expansions!
+            # FIX Mythos B1, B3, N4 & R3: flag unquoted brace expansion & `~+` / `~-` / `~0` tilde dir expansions!
             for raw_t in cmd_raw:
                 is_single_quoted = len(raw_t) >= 2 and raw_t[0] == "'" and raw_t[-1] == "'" and "'" not in raw_t[1:-1]
                 is_double_quoted = len(raw_t) >= 2 and raw_t[0] == '"' and raw_t[-1] == '"' and '"' not in raw_t[1:-1]
                 if not is_single_quoted and not is_double_quoted and _has_brace_expansion(raw_t):
                     uncertainties.append(ParseUncertainty("brace_expansion", f"Unquoted brace expansion: {raw_t[:80]}"))
-                if not is_single_quoted and (raw_t.startswith(("~+", "~-")) or ":~+" in raw_t or ":~-" in raw_t or "=~+" in raw_t or "=~-" in raw_t):
-                    uncertainties.append(ParseUncertainty("tilde_dir_expansion", f"Tilde PWD/OLDPWD expansion: {raw_t[:80]}"))
+                if not is_single_quoted and _TILDE_DIR_RE.search(raw_t):
+                    uncertainties.append(ParseUncertainty("tilde_dir_expansion", f"Tilde dir-stack expansion: {raw_t[:80]}"))
+
+            # FIX Mythos v0.5.0 lower-priority #1: `test -v 'a[$(rm -rf ./src)]'` evaluates quoted subscript arithmetically!
+            if exe in {"test", "["}:
+                for raw_t in cmd_raw[1:]:
+                    if _DYNAMIC_EXPANSION_RE.search(raw_t) or _NOFORK_CMDSUB_RE.search(raw_t):
+                        uncertainties.append(ParseUncertainty("test_dynamic_operand", raw_t[:80]))
+                        if _DYNAMIC_EXPANSION_RE.search(raw_t):
+                            _extract_embedded_cmdsubs(raw_t, depth + 1, "test")
+                        if _NOFORK_CMDSUB_RE.search(raw_t):
+                            _extract_nofork_cmdsubs(raw_t, depth + 1, "test")
 
             # Record path accesses for non-flag args (and key=val args) with ALL possible cwds (fixes Astra P0-B!)
             cwds_snap = tuple(possible_cwds)
@@ -1083,13 +1134,20 @@ class ParableParserAdapter:
             elif kind in {"for", "while", "until", "select"}:
                 has_compound_construct[0] = True
                 loop_words = _as_nodes(getattr(node, "words", None))
-                if not _bump_nodes(len(loop_words)):
-                    return
-                for w in loop_words:
-                    walk_word_parts(w, depth)
+                # FIX Astra v0.5.0 Regression #3b: on oversized loop word list (`for i in <2060 words>; do rm -rf ...`),
+                # mark `max_ast_nodes` fatal AND STILL inspect the loop body so DENY dominates over FORCE_ASK!
+                loop_overflow = not _bump_nodes(len(loop_words))
+                for w in (loop_words[:32] if loop_overflow else loop_words):
+                    if not loop_overflow:
+                        walk_word_parts(w, depth)
+                if loop_overflow:
+                    # Temporarily cap counter to allow inspecting up to 64 nodes of loop body for DENY laws!
+                    node_counter[0] = min(node_counter[0], self._max_nodes - 64)
                 for field_name in ("condition", "body"):
                     for sub in _as_nodes(getattr(node, field_name, None)):
                         walk_node(sub, depth + 1, kind, pipe_id)
+                if loop_overflow:
+                    node_counter[0] = self._max_nodes + 1
                 walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
             elif kind == "for-arith":
                 has_compound_construct[0] = True

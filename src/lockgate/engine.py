@@ -100,7 +100,12 @@ def _match_scoped_grant(
                 continue
             if any("$" in rw or "`" in rw for rw in violated_cmd.raw_words):
                 continue
-            if any(t in {"--exec", "-x"} or t.startswith(("--exec=", "-x")) for t in violated_cmd.tokens[1:]):
+            if any(
+                t in {"--exec", "-x", "-s", "--strategy", "--rebase-merges"}
+                or t.startswith(("--ex", "--strategy", "--rebase-merges"))
+                or (t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("x", "s")))
+                for t in violated_cmd.tokens[1:]
+            ):
                 continue
             full_cmd_str = " ".join(violated_cmd.tokens)
             if not _token_prefix_matches(full_cmd_str, g.command_prefix):
