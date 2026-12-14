@@ -222,6 +222,32 @@ def _inspect_python_source(source: str) -> PythonScriptFact:
             if isinstance(node.slice, py_ast.Constant) and isinstance(node.slice.value, str):
                 observed_subscripts.append(node.slice.value)
 
+    def _extract_py_str(expr: Any) -> str | None:
+        if isinstance(expr, py_ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        # Handle Path("...") or pathlib.Path("...")
+        if isinstance(expr, py_ast.Call) and expr.args:
+            fn = expr.func
+            fn_name = fn.id if isinstance(fn, py_ast.Name) else (fn.attr if isinstance(fn, py_ast.Attribute) else "")
+            if fn_name in {"Path", "PosixPath", "PurePath"}:
+                parts: list[str] = []
+                for a in expr.args:
+                    if isinstance(a, py_ast.Constant) and isinstance(a.value, str):
+                        parts.append(a.value)
+                    else:
+                        return None
+                return os.path.join(*parts) if parts else None
+        # Handle Path("a") / "b"
+        if isinstance(expr, py_ast.BinOp) and isinstance(expr.op, py_ast.Div):
+            left = _extract_py_str(expr.left)
+            right = _extract_py_str(expr.right)
+            if left and right:
+                return os.path.join(left, right)
+        return None
+
+    write_targets: list[str] = []
+    has_dynamic_write = False
+
     for node in py_ast.walk(tree):
         if not isinstance(node, py_ast.Call):
             continue
@@ -237,7 +263,7 @@ def _inspect_python_source(source: str) -> PythonScriptFact:
             resolved = f"*.{func.attr}"
         if resolved:
             observed_calls.append(resolved)
-            if resolved == "open":
+            if resolved in {"open", "io.open", "builtins.open"}:
                 mode_arg = ""
                 if len(node.args) >= 2 and isinstance(node.args[1], py_ast.Constant) and isinstance(node.args[1].value, str):
                     mode_arg = node.args[1].value
@@ -246,6 +272,28 @@ def _inspect_python_source(source: str) -> PythonScriptFact:
                         mode_arg = kw.value.value
                 if any(ch in mode_arg for ch in ("w", "a", "x", "+")):
                     open_write = True
+                    p_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "file"), None)
+                    lit = _extract_py_str(p_arg)
+                    if lit:
+                        write_targets.append(lit)
+                    else:
+                        has_dynamic_write = True
+            elif resolved.endswith((".write_text", ".write_bytes", ".unlink", ".rmdir", ".mkdir", ".touch")):
+                open_write = True
+                if isinstance(func, py_ast.Attribute):
+                    lit = _extract_py_str(func.value)
+                    if lit:
+                        write_targets.append(lit)
+                    else:
+                        has_dynamic_write = True
+            elif resolved in {"os.open", "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.replace", "shutil.rmtree", "shutil.move", "shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.copytree"}:
+                open_write = True
+                for a in node.args[:2]:
+                    lit = _extract_py_str(a)
+                    if lit:
+                        write_targets.append(lit)
+                    else:
+                        has_dynamic_write = True
 
     return PythonScriptFact(
         source=source,
@@ -254,6 +302,8 @@ def _inspect_python_source(source: str) -> PythonScriptFact:
         observed_attrs=tuple(dict.fromkeys(observed_attrs)),
         observed_subscripts=tuple(dict.fromkeys(observed_subscripts)),
         open_write_mode=open_write,
+        write_targets=tuple(dict.fromkeys(write_targets)),
+        has_dynamic_write_target=has_dynamic_write,
     )
 
 
@@ -366,6 +416,33 @@ class ParableParserAdapter:
         node_counter = [0]
         pipeline_counter = [0]
         cwd_state = [initial_cwd]
+        possible_cwds: list[str] = [initial_cwd] if initial_cwd else [""]
+
+        def _add_possible_cwd(path_str: str) -> None:
+            if path_str and path_str not in possible_cwds:
+                if len(possible_cwds) < 24:
+                    possible_cwds.append(path_str)
+                else:
+                    uncertainties.append(ParseUncertainty("cwd_branch_budget", "Too many candidate working directories"))
+
+        def _record_python_fact(pf: PythonScriptFact, py_exe: str) -> None:
+            py_scripts.append(pf)
+            if pf.parse_error:
+                mark_fatal("python_syntax_error", pf.parse_error)
+            cwds_snap = tuple(possible_cwds)
+            for wt in pf.write_targets:
+                path_accesses.append(
+                    PathAccessFact(wt, "python_write", cwd_state[0], py_exe, dynamic=False, possible_cwds=cwds_snap)
+                )
+            if pf.has_dynamic_write_target:
+                uncertainties.append(ParseUncertainty("python_dynamic_write", f"Dynamic Python write target in {py_exe}"))
+
+        def _bump_nodes(count: int = 1) -> bool:
+            node_counter[0] += count
+            if node_counter[0] > self._max_nodes:
+                mark_fatal("max_ast_nodes", f"AST exceeded {self._max_nodes} nodes")
+                return False
+            return True
 
         def mark_fatal(kind: str, detail: str) -> None:
             uncertainties.append(ParseUncertainty(kind, detail, fatal=True))
@@ -438,6 +515,9 @@ class ParableParserAdapter:
         def walk_arith_expr(expr: Any, depth: int, origin: str) -> None:
             if expr is None:
                 return
+            if depth > self._max_depth:
+                mark_fatal("max_recursion_depth", f"Exceeded depth {self._max_depth} in arith ({origin})")
+                return
             if isinstance(expr, str):
                 if _DYNAMIC_EXPANSION_RE.search(expr):
                     uncertainties.append(ParseUncertainty("dynamic_arith", expr[:80]))
@@ -449,15 +529,20 @@ class ParableParserAdapter:
                         uncertainties.append(ParseUncertainty("dynamic_arith", item[:80]))
                         _extract_embedded_cmdsubs(item, depth + 1, origin)
                     continue
-                node_counter[0] += 1
-                if node_counter[0] > self._max_nodes:
-                    mark_fatal("max_ast_nodes", f"AST exceeded {self._max_nodes} nodes")
+                if not _bump_nodes():
                     return
                 ikind = getattr(item, "kind", "")
                 if ikind in {"cmdsub", "procsub"}:
                     for sub in _as_nodes(getattr(item, "command", None)):
                         walk_node(sub, depth + 1, origin)
                 elif ikind in {"number", "var", "empty"}:
+                    # FIX Astra P0-A: Parable represents `"$(cmd)"` inside `$((...))` as `ArithNumber("$(cmd)")`!
+                    for attr in ("value", "name"):
+                        raw_v = getattr(item, attr, None)
+                        if isinstance(raw_v, str) and (_DYNAMIC_EXPANSION_RE.search(raw_v) or "$" in raw_v or "`" in raw_v):
+                            uncertainties.append(ParseUncertainty("dynamic_arith", f"{ikind}.{attr}: {raw_v[:80]}"))
+                            if _DYNAMIC_EXPANSION_RE.search(raw_v):
+                                _extract_embedded_cmdsubs(raw_v, depth + 1, origin)
                     continue
                 elif ikind in {"binary-op", "comma"}:
                     walk_arith_expr(getattr(item, "left", None), depth, origin)
@@ -487,10 +572,15 @@ class ParableParserAdapter:
                     mark_fatal("unrecognized_arith_node", f"Unrecognized arith node: {ikind!r}")
 
         def walk_word_parts(word: Any, depth: int) -> None:
+            if depth > self._max_depth:
+                mark_fatal("max_recursion_depth", f"Exceeded depth {self._max_depth} in word parts")
+                return
             wkind = getattr(word, "kind", "")
             # Allow passing param/part directly
             parts = _as_nodes(getattr(word, "parts", None)) if wkind == "word" or hasattr(word, "parts") else (word,)
             for part in parts:
+                if not _bump_nodes():
+                    return
                 pkind = getattr(part, "kind", "")
                 if pkind == "cmdsub":
                     for sub in _as_nodes(getattr(part, "command", None)):
@@ -499,11 +589,11 @@ class ParableParserAdapter:
                     for sub in _as_nodes(getattr(part, "command", None)):
                         walk_node(sub, depth + 1, "procsub")
                 elif pkind in {"arith", "arith-deprecated"}:
-                    walk_arith_expr(getattr(part, "expression", None), depth, "arith")
+                    walk_arith_expr(getattr(part, "expression", None), depth + 1, "arith")
                 elif pkind == "array":
                     # FIX Mythos F2: walk Array.elements!
                     for elem in _as_nodes(getattr(part, "elements", None)):
-                        walk_word_parts(elem, depth)
+                        walk_word_parts(elem, depth + 1)
                 elif pkind in {"param", "param-indirect", "param-len"}:
                     # FIX Dippy #3 + Mythos param-indirect / param-len!
                     for label in ("param", "arg", "pattern", "replacement", "offset", "length"):
@@ -518,16 +608,26 @@ class ParableParserAdapter:
                                 _extract_embedded_cmdsubs(val, depth + 1, "param")
                         else:
                             for sub in _as_nodes(val):
-                                walk_word_parts(sub, depth)
-                elif pkind in {"ansi-c", "escape", "locale", "empty", "number", "var"}:
+                                walk_word_parts(sub, depth + 1)
+                elif pkind in {"locale", "number", "var"}:
+                    # `$"..."` (locale) expands `$(...)`/backticks in Bash; also scan number/var value!
+                    for attr in ("value", "text", "name"):
+                        raw_v = getattr(part, attr, None)
+                        if isinstance(raw_v, str) and _DYNAMIC_EXPANSION_RE.search(raw_v):
+                            uncertainties.append(ParseUncertainty(f"dynamic_{pkind}", raw_v[:80]))
+                            _extract_embedded_cmdsubs(raw_v, depth + 1, pkind)
+                    continue
+                elif pkind in {"ansi-c", "escape", "empty"}:
                     continue
                 elif pkind == "word" or hasattr(part, "parts"):
-                    walk_word_parts(part, depth)
+                    walk_word_parts(part, depth + 1)
                 else:
                     mark_fatal("unrecognized_word_part", f"Unrecognized word part kind: {pkind!r}")
 
         def walk_redirects(redirects: Any, depth: int, target_exe: str = "", pipe_id: int = -1) -> None:
             for redir in _as_nodes(redirects):
+                if not _bump_nodes():
+                    return
                 rkind = getattr(redir, "kind", "")
                 if rkind == "redirect":
                     op = getattr(redir, "op", "") or ""
@@ -541,23 +641,21 @@ class ParableParserAdapter:
                         if target_exe in _SHELL_NAMES:
                             parse_and_walk(unquoted_target, depth + 1, "herestring", pipe_id)
                         elif _PYTHON_RE.match(target_exe):
-                            pf = _inspect_python_source(unquoted_target)
-                            py_scripts.append(pf)
-                            if pf.parse_error:
-                                mark_fatal("python_syntax_error", pf.parse_error)
+                            _record_python_fact(_inspect_python_source(unquoted_target), target_exe)
                         continue
                     if _is_fd_dup(op, target_val):
                         continue
                     is_dyn = "$" in target_val or "`" in target_val or bool(_GLOB_CHARS_RE.search(unquoted_target))
+                    cwds_snap = tuple(possible_cwds)
                     if ">" in op:
                         output_redirects.append((op, unquoted_target))
                         path_accesses.append(
-                            PathAccessFact(unquoted_target, "redirect_out", cwd_state[0], target_exe, dynamic=is_dyn)
+                            PathAccessFact(unquoted_target, "redirect_out", cwd_state[0], target_exe, dynamic=is_dyn, possible_cwds=cwds_snap)
                         )
                     if "<" in op:
                         input_redirects.append((op, unquoted_target))
                         path_accesses.append(
-                            PathAccessFact(unquoted_target, "redirect_in", cwd_state[0], target_exe, dynamic=is_dyn)
+                            PathAccessFact(unquoted_target, "redirect_in", cwd_state[0], target_exe, dynamic=is_dyn, possible_cwds=cwds_snap)
                         )
                 elif rkind == "heredoc":
                     quoted = bool(getattr(redir, "quoted", False))
@@ -570,13 +668,12 @@ class ParableParserAdapter:
                     if target_exe in _SHELL_NAMES:
                         parse_and_walk(content, depth + 1, "heredoc", pipe_id)
                     elif _PYTHON_RE.match(target_exe):
-                        pf = _inspect_python_source(content)
-                        py_scripts.append(pf)
-                        if pf.parse_error:
-                            mark_fatal("python_syntax_error", pf.parse_error)
+                        _record_python_fact(_inspect_python_source(content), target_exe)
 
         def handle_simple_command(node: Any, depth: int, origin: str, pipe_id: int) -> None:
             words = _as_nodes(getattr(node, "words", None))
+            if not _bump_nodes(len(words)):
+                return
             raw_values: list[str] = []
             for w in words:
                 walk_word_parts(w, depth)
@@ -619,12 +716,13 @@ class ParableParserAdapter:
                 if not is_single_quoted and not is_double_quoted and _has_brace_expansion(raw_t):
                     uncertainties.append(ParseUncertainty("brace_expansion", f"Unquoted brace expansion: {raw_t[:80]}"))
 
-            # Record path accesses for non-flag args (and key=val args) with current effective_cwd
+            # Record path accesses for non-flag args (and key=val args) with ALL possible cwds (fixes Astra P0-B!)
+            cwds_snap = tuple(possible_cwds)
             for raw_t, dec_t in zip(cmd_raw[1:], decoded_tokens[1:]):
                 is_single_quoted = len(raw_t) >= 2 and raw_t[0] == "'" and raw_t[-1] == "'" and "'" not in raw_t[1:-1]
                 is_dyn = (not is_single_quoted) and ("$" in raw_t or "`" in raw_t or bool(_GLOB_CHARS_RE.search(dec_t)))
                 path_accesses.append(
-                    PathAccessFact(dec_t, "arg", cwd_state[0], exe, dynamic=is_dyn)
+                    PathAccessFact(dec_t, "arg", cwd_state[0], exe, dynamic=is_dyn, possible_cwds=cwds_snap)
                 )
 
             redir_pairs: list[tuple[str, str]] = []
@@ -646,26 +744,40 @@ class ParableParserAdapter:
                 origin=origin,
                 pipeline_id=pipe_id,
                 effective_cwd=cwd_state[0],
+                possible_cwds=cwds_snap,
             )
             commands.append(parsed_cmd)
 
-            # FIX Mythos B2: track `cd <target>` at ANY depth (subshells, brace groups, if-branches)!
-            if exe == "cd" and pipe_id == -1:
+            # FIX Astra P0-B + Mythos B2: accumulate ALL possible cwds across cd/pushd/popd!
+            # Never call os.path.normpath on `..` before symlink resolution (preserves P0-C `link/..`).
+            if exe in {"cd", "pushd"} and pipe_id == -1:
                 if origin in {"if", "for", "while", "until", "case", "for-arith"}:
                     uncertainties.append(ParseUncertainty("conditional_cd", "Directory change inside control flow"))
-                cd_args = [t for t in decoded_tokens[1:] if not t.startswith("-")]
+                cd_args = [t for t in decoded_tokens[1:] if not t.startswith("-") or t == "-"]
                 if not cd_args:
-                    cwd_state[0] = os.path.expanduser("~")
+                    home = os.path.expanduser("~")
+                    cwd_state[0] = home
+                    _add_possible_cwd(home)
+                elif cd_args[0] == "-":
+                    uncertainties.append(ParseUncertainty("dynamic_cd", f"{exe} - depends on OLDPWD"))
                 elif "$" not in cmd_raw[-1] and "`" not in cmd_raw[-1]:
                     tgt = os.path.expanduser(cd_args[0])
                     if os.path.isabs(tgt):
-                        cwd_state[0] = os.path.normpath(tgt)
-                    elif cwd_state[0]:
-                        cwd_state[0] = os.path.normpath(os.path.join(cwd_state[0], tgt))
+                        cwd_state[0] = tgt
+                        _add_possible_cwd(tgt)
                     else:
-                        cwd_state[0] = os.path.normpath(tgt)
+                        new_candidates: list[str] = []
+                        for base in list(possible_cwds):
+                            cand = os.path.join(base, tgt) if base else tgt
+                            new_candidates.append(cand)
+                        if new_candidates:
+                            cwd_state[0] = new_candidates[-1]
+                            for c in new_candidates:
+                                _add_possible_cwd(c)
                 else:
-                    uncertainties.append(ParseUncertainty("dynamic_cd", f"Dynamic cd target: {cd_args[0]}"))
+                    uncertainties.append(ParseUncertainty("dynamic_cd", f"Dynamic {exe} target: {cd_args[0]}"))
+            elif exe == "popd" and pipe_id == -1:
+                uncertainties.append(ParseUncertainty("dynamic_cd", "popd changes cwd from directory stack"))
 
             # If a wrapper like `sudo bash <<EOF` has a heredoc attached to the outer command, pass heredocs along!
             outer_heredocs = [r for r in _as_nodes(getattr(node, "redirects", None)) if getattr(r, "kind", "") == "heredoc"]
@@ -723,6 +835,12 @@ class ParableParserAdapter:
                         parse_and_walk(t.split("=", 1)[1], depth + 1, "env_split", pipe_id)
                         return
                     if t in {"-u", "--unset", "-C", "--chdir"}:
+                        if t in {"-C", "--chdir"} and i + 1 < len(toks):
+                            ch_tgt = os.path.expanduser(toks[i + 1])
+                            if os.path.isabs(ch_tgt):
+                                _add_possible_cwd(ch_tgt)
+                            elif cwd_state[0]:
+                                _add_possible_cwd(os.path.join(cwd_state[0], ch_tgt))
                         i += 2
                         continue
                     if t.startswith("-"):
@@ -753,12 +871,15 @@ class ParableParserAdapter:
                     if t in flags_with_arg:
                         if exe in {"strace", "ltrace"} and t == "-o" and i + 1 < len(toks):
                             output_redirects.append((f"{exe}-o", toks[i + 1]))
-                            path_accesses.append(PathAccessFact(toks[i + 1], "redirect_out", cwd_state[0], exe))
+                            path_accesses.append(PathAccessFact(toks[i + 1], "redirect_out", cwd_state[0], exe, possible_cwds=tuple(possible_cwds)))
+                        elif t in {"-D", "--chdir", "--working-directory"} and i + 1 < len(toks):
+                            ch_tgt = os.path.expanduser(toks[i + 1])
+                            _add_possible_cwd(ch_tgt if os.path.isabs(ch_tgt) else os.path.join(cwd_state[0], ch_tgt))
                         i += 2
                         continue
                     if exe in {"strace", "ltrace"} and t.startswith("-o") and len(t) > 2:
                         output_redirects.append((f"{exe}-o", t[2:]))
-                        path_accesses.append(PathAccessFact(t[2:], "redirect_out", cwd_state[0], exe))
+                        path_accesses.append(PathAccessFact(t[2:], "redirect_out", cwd_state[0], exe, possible_cwds=tuple(possible_cwds)))
                         i += 1
                         continue
                     if t.startswith("-"):
@@ -775,10 +896,7 @@ class ParableParserAdapter:
                             parse_and_walk(getattr(hd, "content", "") or "", depth + 1, "heredoc", pipe_id)
                     elif inherited_heredocs and _PYTHON_RE.match(inner_exe):
                         for hd in inherited_heredocs:
-                            pf = _inspect_python_source(getattr(hd, "content", "") or "")
-                            py_scripts.append(pf)
-                            if pf.parse_error:
-                                mark_fatal("python_syntax_error", pf.parse_error)
+                            _record_python_fact(_inspect_python_source(getattr(hd, "content", "") or ""), inner_exe)
                     parse_and_walk(" ".join(cmd.raw_words[i:]), depth + 1, f"wrapper:{exe}", pipe_id)
                 return
 
@@ -807,16 +925,10 @@ class ParableParserAdapter:
                 while i < len(toks):
                     t = toks[i]
                     if t == "-c" and i + 1 < len(toks):
-                        pf = _inspect_python_source(toks[i + 1])
-                        py_scripts.append(pf)
-                        if pf.parse_error:
-                            mark_fatal("python_syntax_error", pf.parse_error)
+                        _record_python_fact(_inspect_python_source(toks[i + 1]), exe)
                         return
                     if t.startswith("-c") and len(t) > 2:
-                        pf = _inspect_python_source(t[2:])
-                        py_scripts.append(pf)
-                        if pf.parse_error:
-                            mark_fatal("python_syntax_error", pf.parse_error)
+                        _record_python_fact(_inspect_python_source(t[2:]), exe)
                         return
                     if t in {"-m", "-W", "-X"}:
                         i += 2
@@ -831,9 +943,10 @@ class ParableParserAdapter:
         def walk_cond_expr(node: Any, depth: int) -> None:
             if node is None:
                 return
-            node_counter[0] += 1
-            if node_counter[0] > self._max_nodes:
-                mark_fatal("max_ast_nodes", f"AST exceeded {self._max_nodes} nodes")
+            if depth > self._max_depth:
+                mark_fatal("max_recursion_depth", f"Exceeded depth {self._max_depth} in cond-expr")
+                return
+            if not _bump_nodes():
                 return
             ckind = getattr(node, "kind", "")
             if ckind == "binary-test":
@@ -856,9 +969,10 @@ class ParableParserAdapter:
                 mark_fatal("unrecognized_cond_node", f"Unrecognized cond node: {ckind!r}")
 
         def walk_node(node: Any, depth: int, origin: str, pipe_id: int = -1) -> None:
-            node_counter[0] += 1
-            if node_counter[0] > self._max_nodes:
-                mark_fatal("max_ast_nodes", f"AST exceeded {self._max_nodes} nodes")
+            if depth > self._max_depth:
+                mark_fatal("max_recursion_depth", f"Exceeded depth {self._max_depth} at {origin}")
+                return
+            if not _bump_nodes():
                 return
             kind = getattr(node, "kind", "")
             if kind == "command":
@@ -876,11 +990,13 @@ class ParableParserAdapter:
                     walk_node(c, depth, "pipeline", cur_pipe)
             elif kind in {"subshell", "brace-group"}:
                 saved_cwd = cwd_state[0]
+                saved_possible = list(possible_cwds)
                 for body in _as_nodes(getattr(node, "body", None) or getattr(node, "commands", None)):
                     walk_node(body, depth + 1, kind, pipe_id)
                 walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
                 if kind == "subshell":
                     cwd_state[0] = saved_cwd
+                    possible_cwds[:] = saved_possible
             elif kind == "if":
                 for field_name in ("condition", "then_body", "else_body"):
                     for sub in _as_nodes(getattr(node, field_name, None)):

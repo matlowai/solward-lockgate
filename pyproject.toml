@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solward-lockgate"
-version = "0.3.1"
+version = "0.4.0"
 description = "Composable, contract-driven PreToolUse security & approval gate for AI coding agents (agy, Claude Code, pi, Codex)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,7 +18,7 @@ lockgate = "lockgate.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-lockgate = ["policy.default.toml"]
+lockgate = ["policy.default.toml", "lockgate-hook-supervisor.sh"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

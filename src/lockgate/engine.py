@@ -42,11 +42,19 @@ def _match_scoped_grant(
     *,
     violation: LawViolation,
     action: ToolAction,
+    fact: ParseFact | None = None,
     now_epoch: float | None = None,
 ) -> ScopedGrant | None:
-    if violation.non_overridable:
+    # FIX Astra P0-F: never grant over non-overridable laws OR BypassSandbox invocations!
+    if violation.non_overridable or action.bypass_sandbox:
         return None
     now = time.time() if now_epoch is None else now_epoch
+
+    # Resolve the full violated atomic command from ParseFact when available
+    violated_cmd = None
+    if fact is not None and 0 <= violation.command_index < len(fact.commands):
+        violated_cmd = fact.commands[violation.command_index]
+
     for g in grants:
         if g.expires_at_epoch <= now:
             continue
@@ -57,20 +65,53 @@ def _match_scoped_grant(
             scope_ok = bool(target_cid) and action.conversation_id == target_cid
         elif g.scope.startswith("cwd:"):
             raw_target = os.path.expanduser(g.scope.split(":", 1)[1])
-            target_cwd = os.path.realpath(raw_target) if os.path.exists(raw_target) else os.path.normpath(raw_target)
-            cur_raw = os.path.expanduser(action.cwd) if action.cwd else ""
-            cur_cwd = os.path.realpath(cur_raw) if (cur_raw and os.path.exists(cur_raw)) else (os.path.normpath(cur_raw) if cur_raw else "")
-            scope_ok = bool(cur_cwd) and (cur_cwd == target_cwd or cur_cwd.startswith(target_cwd + os.sep))
+            target_cwd = os.path.realpath(raw_target)
+            # FIX Astra P0-F: check EVERY candidate cwd of the violated command (catches `cd ../peer && git rebase`)!
+            cand_cwds: list[str] = []
+            if violated_cmd is not None:
+                cand_cwds.extend(c for c in (*violated_cmd.possible_cwds, violated_cmd.effective_cwd) if c)
+            if action.cwd:
+                cand_cwds.append(action.cwd)
+            cand_cwds = list(dict.fromkeys(cand_cwds))
+            if not cand_cwds:
+                scope_ok = False
+            else:
+                scope_ok = all(
+                    (rc := os.path.realpath(os.path.expanduser(c))) == target_cwd or rc.startswith(target_cwd + os.sep)
+                    for c in cand_cwds
+                )
+            # Reject cwd-scoped grants when git explicitly targets another directory via `-C`/`--git-dir`/`--work-tree`
+            if scope_ok and violated_cmd is not None and violated_cmd.executable == "git":
+                if any(
+                    t in {"-C", "--git-dir", "--work-tree"} or t.startswith(("-C", "--git-dir=", "--work-tree="))
+                    for t in violated_cmd.tokens[1:]
+                ):
+                    scope_ok = False
         else:
             scope_ok = False
         if not scope_ok:
             continue
-        # FIX Mythos B8: Match ONLY the violated atomic command fragment (NEVER whole action.command_line!)
-        # so a narrow grant for `git push --force origin feature` CANNOT discharge a second push in `&&`.
-        if not violation.matched_command:
-            return None
-        if not _token_prefix_matches(violation.matched_command, g.command_prefix):
-            return None
+
+        # FIX Astra P0-F + Mythos B8: match against FULL atomic command tokens (NOT truncated matched_command),
+        # and prevent argument/refspec laundering (e.g. appending `main` to a narrow feature-branch push grant)!
+        if violated_cmd is not None:
+            # Never discharge a command containing dynamic shell/glob tokens
+            if any("$" in rw or "`" in rw for rw in violated_cmd.raw_words):
+                continue
+            full_cmd_str = " ".join(violated_cmd.tokens)
+            if not _token_prefix_matches(full_cmd_str, g.command_prefix):
+                continue
+            grant_toks = g.command_prefix.strip().split()
+            extra_toks = list(violated_cmd.tokens[len(grant_toks) :])
+            # For git push / branch / tag / ref mutations, forbid ANY extra positional targets/refspecs!
+            if violation.rule_id.startswith(("git:push-", "git:branch-", "git:tag-", "git:update-ref", "git:symbolic-ref")):
+                if any(not t.startswith("-") for t in extra_toks):
+                    continue
+        else:
+            if not violation.matched_command:
+                return None
+            if not _token_prefix_matches(violation.matched_command, g.command_prefix):
+                return None
         return g
     return None
 
@@ -146,7 +187,7 @@ class LockgateEngine:
                 ),
             )
             for v in violations:
-                g = _match_scoped_grant(self._grants, violation=v, action=action)
+                g = _match_scoped_grant(self._grants, violation=v, action=action, fact=fact)
                 if g is not None:
                     used_grants.append(g)
                 else:

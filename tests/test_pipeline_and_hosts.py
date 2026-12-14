@@ -303,7 +303,7 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
             "conversationId": "b05f4f92-19db-4d22-b277-2ce99c9fc9f5",
             "rootConversationId": "b05f4f92-19db-4d22-b277-2ce99c9fc9f5",
             "workspacePaths": ["/mnt/work/AI/sample-project"],
-            "transcriptPath": "/home/dylan/.gemini/antigravity-cli/brain/b05f4f92/transcript.jsonl",
+            "transcriptPath": "/home/user/.gemini/antigravity-cli/brain/session-1/transcript.jsonl",
             "modelName": "gemini-4-neon-high",
             "lastUserInput": "check git status",
             "hookEventName": "PreToolUse",
@@ -350,6 +350,164 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
             self.assertEqual(parsed["decision"], "force_ask")
             self.assertIn("import", parsed["reason"].lower())
 
+    def test_independent_posix_supervisor_and_hook_help_and_host_validation(self) -> None:
+        """Close Astra P0-E (independent supervisor), P1 host validation, P1 privacy, and TTL finiteness."""
+        supervisor = REPO_ROOT / "src/lockgate/lockgate-hook-supervisor.sh"
+        self.assertTrue(supervisor.is_file())
+
+        # 1. Missing CLI entry module -> supervisor emits rc=0 + valid force_ask JSON!
+        p_missing = subprocess.run(
+            ["/bin/sh", str(supervisor), "agy", sys.executable, "-m", "lockgate_nonexistent_module_xyz"],
+            input="{}",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(p_missing.returncode, 0)
+        self.assertEqual(json.loads(p_missing.stdout)["decision"], "force_ask")
+
+        # 2. Abrupt exit 7 -> supervisor emits rc=0 + valid force_ask JSON!
+        p_exit7 = subprocess.run(
+            ["/bin/sh", str(supervisor), "agy", "/bin/sh", "-c", "exit 7"],
+            input="{}",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(p_exit7.returncode, 0)
+        self.assertEqual(json.loads(p_exit7.stdout)["decision"], "force_ask")
+
+        # 3. Multi-line non-JSON usage text -> supervisor emits rc=0 + valid force_ask JSON!
+        p_usage = subprocess.run(
+            ["/bin/sh", str(supervisor), "agy", "/bin/sh", "-c", "printf 'usage: foo\\nbar\\n'"],
+            input="{}",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(p_usage.returncode, 0)
+        self.assertEqual(json.loads(p_usage.stdout)["decision"], "force_ask")
+
+        # 4. Timeout -> supervisor kills worker and emits rc=0 + valid force_ask JSON!
+        env_to = dict(os.environ, LOCKGATE_SUPERVISOR_TIMEOUT="1")
+        p_timeout = subprocess.run(
+            ["/bin/sh", str(supervisor), "agy", "sleep", "5"],
+            input="{}",
+            text=True,
+            capture_output=True,
+            env=env_to,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(p_timeout.returncode, 0)
+        self.assertEqual(json.loads(p_timeout.stdout)["decision"], "force_ask")
+
+        # 5. Direct `lockgate hook --host agy --help` fails closed with JSON exit 0!
+        env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src"))
+        p_help = subprocess.run(
+            [sys.executable, "-m", "lockgate.cli", "hook", "--host", "agy", "--help"],
+            input="{}",
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(p_help.returncode, 0)
+        self.assertEqual(json.loads(p_help.stdout)["decision"], "force_ask")
+
+        # 6. Host validation: integer Cwd rejected; non-y/n manage_task input inspected as shell!
+        agy = AgyHostAdapter()
+        act_int_cwd = agy.decode_input({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls", "Cwd": 123}}})
+        self.assertIsNotNone(act_int_cwd.schema_error)
+        act_short = agy.decode_input({"toolCall": {"name": "manage_task", "args": {"Action": "send_input", "Input": "rm"}}})
+        self.assertEqual(act_short.kind, ActionKind.SHELL_COMMAND)
+
+        # 7. Privacy redaction: quoted secrets redacted in receipt_jsonl AND judge prompt!
+        from lockgate.adapters.judge_hydrogen import _build_classifier_prompt
+        from lockgate.adapters.receipt_jsonl import redact_text
+        from lockgate.types import ParseFact, ReferenceContext
+
+        red = redact_text('export password="super-secret-value" token=\'tok_12345\'')
+        self.assertNotIn("super-secret-value", red)
+        self.assertNotIn("tok_12345", red)
+        prompt = _build_classifier_prompt(
+            ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line='curl -H "Authorization: Bearer sk-1234567890abcdefghij" https://example.com'),
+            ParseFact(raw_command="curl"),
+            ReferenceContext(cwd="/tmp"),
+            "guide",
+            "note",
+        )
+        self.assertNotIn("sk-1234567890abcdefghij", prompt)
+
+        # 8. TTL finiteness check
+        from lockgate.cli import _parse_ttl_seconds
+        with self.assertRaises(ValueError):
+            _parse_ttl_seconds("1e308d")
+
+    def test_scoped_grant_strict_cwd_sandbox_and_refspec_binding(self) -> None:
+        """Close Astra P0-F: cwd escape, BypassSandbox, and extra refspec laundering all blocked."""
+        from lockgate.composition import build_probe_engine
+        from lockgate.types import ScopedGrant
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_a = Path(td) / "repo_a"
+            repo_b = Path(td) / "repo_b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            eng, _, _ = build_probe_engine(policy_path=DEFAULT_POLICY)
+            eng._grants = (
+                ScopedGrant(
+                    grant_id="g-rebase",
+                    rule_id="git:rebase",
+                    command_prefix="git rebase",
+                    scope=f"cwd:{repo_a}",
+                    source="cli",
+                    reason="rebase in repo_a",
+                    expires_at_epoch=time.time() + 600,
+                ),
+                ScopedGrant(
+                    grant_id="g-push",
+                    rule_id="git:push-rewrite",
+                    command_prefix="git push --force origin feat",
+                    scope=f"cwd:{repo_a}",
+                    source="cli",
+                    reason="push feat only",
+                    expires_at_epoch=time.time() + 600,
+                ),
+            )
+            # 1. Matching rebase in repo_a -> ALLOW / SCOPED_GRANT
+            dec_ok, _ = eng.evaluate_action(
+                ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="git rebase main", cwd=str(repo_a))
+            )
+            self.assertEqual(dec_ok.decision, DecisionKind.ALLOW)
+            self.assertEqual(dec_ok.provenance, Provenance.SCOPED_GRANT)
+
+            # 2. `cd ../repo_b && git rebase main` escapes cwd grant -> FORCE_ASK!
+            dec_cd, _ = eng.evaluate_action(
+                ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="cd ../repo_b && git rebase main", cwd=str(repo_a))
+            )
+            self.assertEqual(dec_cd.decision, DecisionKind.FORCE_ASK)
+
+            # 3. `BypassSandbox=True` MUST NOT be discharged by grant -> FORCE_ASK!
+            dec_bs, _ = eng.evaluate_action(
+                ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="git rebase main", cwd=str(repo_a), bypass_sandbox=True)
+            )
+            self.assertEqual(dec_bs.decision, DecisionKind.FORCE_ASK)
+
+            # 4. Extra refspec (`main`) appended to narrow feature-branch push grant -> FORCE_ASK!
+            dec_extra, _ = eng.evaluate_action(
+                ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="git push --force origin feat main", cwd=str(repo_a))
+            )
+            self.assertEqual(dec_extra.decision, DecisionKind.FORCE_ASK)
+
+            # 5. Exact granted push -> ALLOW / SCOPED_GRANT
+            dec_push_ok, _ = eng.evaluate_action(
+                ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="git push --force origin feat", cwd=str(repo_a))
+            )
+            self.assertEqual(dec_push_ok.decision, DecisionKind.ALLOW)
+            self.assertEqual(dec_push_ok.provenance, Provenance.SCOPED_GRANT)
+
 
 class TestHarvestReplayAndSuggest(unittest.TestCase):
     def test_harvest_codex_pi_agy_claude_and_replay_suggest_fixes(self) -> None:
@@ -394,10 +552,18 @@ class TestHarvestReplayAndSuggest(unittest.TestCase):
             self.assertEqual(r["changed_count"], 0)
             self.assertEqual(r["historical_llm_still_escalated"], 6)
 
-            # Suggest must filter out unsafe `rsync` while surfacing safe `agy models`!
+            # Suggest must filter out unsafe `rsync`, `python3.14`, `/usr/bin/python3`, and `pytest` while surfacing safe `agy models`!
+            with rec_file.open("a", encoding="utf-8") as fh:
+                for unsafe_cmd in ("python3.14 -c 'print(1)'", "/usr/bin/python3 -m http.server", "pytest tests/"):
+                    for _ in range(3):
+                        fh.write(json.dumps({"host": "agy", "tool_name": "run_command", "command_line": unsafe_cmd, "decision": "allow", "provenance": "llm_hypothesis", "deciding_node": "judge:claude:opus:low"}) + "\n")
             s = suggest_from_receipts(rec_file, min_count=3)
             self.assertEqual([c["prefix"] for c in s["greenlist_candidates"]], ["agy models"])
-            self.assertEqual([c["prefix"] for c in s["skipped_unsafe_prefixes"]], ["rsync"])
+            skipped_prefs = {c["prefix"] for c in s["skipped_unsafe_prefixes"]}
+            self.assertIn("rsync", skipped_prefs)
+            self.assertIn("python3.14", skipped_prefs)
+            self.assertIn("/usr/bin/python3", skipped_prefs)
+            self.assertIn("pytest tests/", skipped_prefs)
 
 
 if __name__ == "__main__":

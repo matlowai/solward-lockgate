@@ -107,6 +107,8 @@ _GLOB_RE = re.compile(r"[*?\[\]{}]")
 _TEXT_ONLY_COMMANDS = frozenset({"echo", "true", "false"})
 _MUTATING_PATH_COMMANDS = frozenset({"rm", "mv", "cp", "ln", "tee", "chmod", "chown", "truncate", "touch", "sed", "uniq", "sort", "dd", "install", "rsync", "patch"})
 _WRITE_OUTPUT_FLAG_PREFIXES = ("--output-file=", "--output=", "--filename=", "--basetemp=", "--log-file=", "-o=", "-f=")
+_WRITE_OUTPUT_FLAG_NAMES = frozenset({"--output-file", "--output", "--filename", "--basetemp", "--log-file", "-o"})
+_SHORT_PATH_OPTION_CHARS = frozenset("foCmiwdTSI")
 _WRITE_FILE_TOOLS = frozenset({"write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content", "Write", "Edit", "MultiEdit", "NotebookEdit", "write", "edit"})
 _SENSITIVE_HINT_TOKENS = (".ssh", ".aws", ".gnupg", ".env", "vault", ".gemini", ".claude", "solward-lockgate", ".bashrc", ".zshrc")
 
@@ -115,35 +117,32 @@ def _law_outcome(action_str: str) -> LawOutcome:
     return LawOutcome.DENY if action_str == "deny" else LawOutcome.FORCE_ASK
 
 
-def _normalize_path_str(raw: str, cwd: str) -> str:
+def _join_raw_path(raw: str, cwd: str) -> str:
+    """Join raw path with cwd WITHOUT collapsing `..` before symlink resolution (fixes Astra P0-C)."""
     expanded = os.path.expanduser(raw)
     if not os.path.isabs(expanded) and cwd:
-        expanded = os.path.normpath(os.path.join(cwd, expanded))
-    else:
-        expanded = os.path.normpath(expanded)
+        return os.path.join(os.path.expanduser(cwd), expanded)
     return expanded
 
 
-def _resolve_with_parent_symlink(norm_cand: str) -> str:
-    """Resolve symlinks for existing paths AND nearest existing parent dir (for new files!)."""
-    try:
-        if os.path.lexists(norm_cand):
-            return os.path.realpath(norm_cand)
-        # Walk up to nearest existing parent so `symlink_to_ssh/newfile` resolves cleanly!
-        cur = norm_cand
-        tail_parts: list[str] = []
-        for _ in range(32):
-            parent = os.path.dirname(cur)
-            if parent == cur:
-                break
-            tail_parts.append(os.path.basename(cur))
-            cur = parent
-            if os.path.lexists(cur):
-                resolved_parent = os.path.realpath(cur)
-                return os.path.normpath(os.path.join(resolved_parent, *reversed(tail_parts)))
-    except OSError:
-        pass
-    return norm_cand
+def _normalize_path_str(raw: str, cwd: str) -> str:
+    return os.path.normpath(_join_raw_path(raw, cwd))
+
+
+def _resolve_path_candidates(raw: str, cwd: str, *, resolve_fs: bool) -> list[str]:
+    """Return POSIX realpath (symlinks resolved BEFORE `..`) AND lexical normpath."""
+    raw_joined = _join_raw_path(raw, cwd)
+    norm_cand = os.path.normpath(raw_joined)
+    out = [norm_cand]
+    # Only call os.path.realpath when raw_joined is absolute (otherwise realpath silently uses Lockgate's own process cwd!).
+    if resolve_fs and os.path.isabs(raw_joined):
+        try:
+            real = os.path.realpath(raw_joined)
+            if real != norm_cand:
+                out.insert(0, real)
+        except OSError:
+            pass
+    return out
 
 
 def _matches_single_path(
@@ -156,12 +155,7 @@ def _matches_single_path(
 ) -> str | None:
     if not candidate:
         return None
-    norm_cand = _normalize_path_str(candidate, cwd)
-    candidates = [norm_cand]
-    if resolve_fs:
-        real = _resolve_with_parent_symlink(norm_cand)
-        if real != norm_cand:
-            candidates.append(real)
+    candidates = _resolve_path_candidates(candidate, cwd, resolve_fs=resolve_fs)
 
     raw_clean = candidate.rstrip("/")
     for cand in candidates:
@@ -169,9 +163,18 @@ def _matches_single_path(
         for pat in sensitive_patterns:
             pat_clean = pat.rstrip("/")
             if pat_clean.startswith(("~/", "/")):
-                norm_pat = os.path.normpath(os.path.expanduser(pat_clean))
-                if cand == norm_pat or cand.startswith(norm_pat + os.sep):
-                    return pat
+                pat_expanded = os.path.expanduser(pat_clean)
+                pat_norms = [os.path.normpath(pat_expanded)]
+                if resolve_fs:
+                    try:
+                        rp = os.path.realpath(pat_expanded)
+                        if rp != pat_norms[0]:
+                            pat_norms.append(rp)
+                    except OSError:
+                        pass
+                for norm_pat in pat_norms:
+                    if cand == norm_pat or cand.startswith(norm_pat + os.sep):
+                        return pat
             elif "/" in pat_clean:
                 suffix = os.sep + pat_clean.replace("/", os.sep)
                 if cand.endswith(suffix) or (suffix + os.sep) in cand or raw_clean == pat_clean:
@@ -198,10 +201,21 @@ def _matches_sensitive_path(
     # Check RHS of flag/key=value tokens (`--file=~/.ssh/id_rsa`, `if=/mnt/...`)
     if "=" in candidate:
         rhs = candidate.split("=", 1)[1]
-        hit = _matches_single_path(rhs, sensitive_patterns, env_benign_suffixes, cwd, resolve_fs=resolve_fs)
+        hit = _matches_sensitive_path(rhs, sensitive_patterns, env_benign_suffixes, cwd, resolve_fs=resolve_fs)
         if hit:
             return hit
+    # FIX Astra P0-B: check attached short-option values (`grep -f.env.review`, `-rf.env`, `-o~/.ssh/x`)!
     if candidate.startswith("-"):
+        if not candidate.startswith("--") and len(candidate) > 2:
+            tails: list[str] = [candidate[2:]]
+            for idx_ch, ch in enumerate(candidate[1:-1], start=1):
+                if ch in _SHORT_PATH_OPTION_CHARS:
+                    tails.append(candidate[idx_ch + 1 :])
+            for tail in dict.fromkeys(tails):
+                if tail and not tail.startswith("-"):
+                    hit = _matches_sensitive_path(tail, sensitive_patterns, env_benign_suffixes, cwd, resolve_fs=resolve_fs)
+                    if hit:
+                        return hit
         return None
     # Catch dynamic `$HOME/...` or globbed `~/.ss?/...` / `.env*` hints directly!
     if "$HOME" in candidate or "${HOME}" in candidate:
@@ -278,18 +292,30 @@ def _is_trusted_executable_path(raw_executable: str) -> bool:
     return norm.startswith(_SYSTEM_BIN_PREFIXES)
 
 
-def _is_ancestor_of_sensitive(candidate: str, sensitive_patterns: tuple[str, ...], cwd: str) -> str | None:
-    """True if `candidate` is an ancestor directory of any absolute/~ sensitive path (Mythos B5)."""
+def _is_ancestor_of_sensitive(
+    candidate: str, sensitive_patterns: tuple[str, ...], cwd: str, *, resolve_fs: bool = True
+) -> str | None:
+    """True if `candidate` is an ancestor directory of any absolute/~ sensitive path (Mythos B5 + Astra P0-C)."""
     if not candidate or candidate.startswith("-"):
         return None
-    norm_cand = _normalize_path_str(candidate, cwd)
-    for pat in sensitive_patterns:
-        pat_clean = pat.rstrip("/")
-        if not pat_clean.startswith(("~/", "/")):
-            continue
-        norm_pat = os.path.normpath(os.path.expanduser(pat_clean))
-        if norm_cand == "/" or norm_pat == norm_cand or norm_pat.startswith(norm_cand + os.sep):
-            return pat
+    cands = _resolve_path_candidates(candidate, cwd, resolve_fs=resolve_fs)
+    for norm_cand in cands:
+        for pat in sensitive_patterns:
+            pat_clean = pat.rstrip("/")
+            if not pat_clean.startswith(("~/", "/")):
+                continue
+            pat_exp = os.path.expanduser(pat_clean)
+            pat_norms = [os.path.normpath(pat_exp)]
+            if resolve_fs:
+                try:
+                    rp = os.path.realpath(pat_exp)
+                    if rp != pat_norms[0]:
+                        pat_norms.append(rp)
+                except OSError:
+                    pass
+            for norm_pat in pat_norms:
+                if norm_cand == "/" or norm_pat == norm_cand or norm_pat.startswith(norm_cand + os.sep):
+                    return pat
     return None
 
 
@@ -298,13 +324,16 @@ def _matches_long_prefix(token: str, full_flag: str, min_len: int) -> bool:
     return len(token) >= min_len and token.startswith("--") and full_flag.startswith(token)
 
 
-def _is_inside_roots(cwd: str, roots: tuple[str, ...]) -> bool:
+def _is_inside_roots(cwd: str, roots: tuple[str, ...], *, resolve_fs: bool = True) -> bool:
+    """Verify containment using POSIX symlink-first resolution (fixes Astra P0-C)."""
     if not cwd or not roots:
         return False
-    norm_cwd = os.path.normpath(os.path.expanduser(cwd))
+    expanded = os.path.expanduser(cwd)
+    cand = os.path.realpath(expanded) if resolve_fs else os.path.normpath(expanded)
     for r in roots:
-        norm_r = os.path.normpath(os.path.expanduser(r))
-        if norm_cwd == norm_r or norm_cwd.startswith(norm_r + os.sep):
+        r_exp = os.path.expanduser(r)
+        r_real = os.path.realpath(r_exp) if resolve_fs else os.path.normpath(r_exp)
+        if cand == r_real or cand.startswith(r_real + os.sep):
             return True
     return False
 
@@ -353,27 +382,22 @@ class DeterministicLawEngine:
             )
             return LawVerdict(outcome=v.outcome, rule_id=v.rule_id, reason=v.reason, violations=(v,), non_overridable=True)
 
-        # 2. Incomplete / failed parse MUST fail closed BEFORE Stage 2 (fixes Astra P1-2)!
+        # 2. Collect ALL violations across env vars, pipelines, commands, Python AST, and ALL PathAccessFacts FIRST
+        #    so deletion dominance (`DENY`) still wins over incomplete-parse `FORCE_ASK` (fixes Astra P1-3!).
+        violations: list[LawViolation] = []
+
+        # 2a. Record incomplete / failed parse as non-overridable fail-closed violation (sorted AFTER DENY!)
         if fact.completeness != ParseCompleteness.COMPLETE:
             fatal_notes = "; ".join(f"{u.kind}: {u.detail}" for u in fact.uncertainties if u.fatal) or (fact.parse_error or "incomplete parse")
-            v = LawViolation(
-                outcome=_law_outcome(self._cfg.engine.fail_closed_decision),
-                rule_id=f"engine:parse-{fact.completeness.value}",
-                reason=f"Shell analysis was {fact.completeness.value} ({fatal_notes}); failing closed.",
-                non_overridable=True,
-                matched_command=fact.raw_command[:120],
+            violations.append(
+                LawViolation(
+                    outcome=_law_outcome(self._cfg.engine.fail_closed_decision),
+                    rule_id=f"engine:parse-{fact.completeness.value}",
+                    reason=f"Shell analysis was {fact.completeness.value} ({fatal_notes}); failing closed.",
+                    non_overridable=True,
+                    matched_command=fact.raw_command[:120],
+                )
             )
-            return LawVerdict(
-                outcome=v.outcome,
-                rule_id=v.rule_id,
-                reason=v.reason,
-                violations=(v,),
-                non_overridable=True,
-                matched_command=v.matched_command,
-            )
-
-        # 3. Collect ALL violations across env vars, pipelines, commands, Python AST, and ALL PathAccessFacts!
-        violations: list[LawViolation] = []
 
         # 3a. Dangerous environment variables (respecting safe_env_var_values like PAGER=cat)
         for var, val in fact.env_assignments:
@@ -414,12 +438,11 @@ class DeterministicLawEngine:
                 violated_cmd_indices.add(idx)
                 violations.extend(cmd_viols)
 
-        # 3e. Inspect ALL PathAccessFacts against BOTH effective_cwd AND initial action.cwd
-        #     (fixes Mythos #1: failed/skipped `cd /nonexistent; cat .ssh/id_ed25519` desync!).
+        # 3e. Inspect ALL PathAccessFacts against ALL possible_cwds (initial + intermediate + final; fixes Astra P0-B!)
         for pa in fact.path_accesses:
             if pa.access_kind == "arg" and pa.command_exe in _TEXT_ONLY_COMMANDS:
                 continue
-            cwds_to_check = tuple(dict.fromkeys(c for c in (pa.effective_cwd, action.cwd) if c)) or ("",)
+            cwds_to_check = tuple(dict.fromkeys(c for c in (*pa.possible_cwds, pa.effective_cwd, action.cwd) if c)) or ("",)
             hit = None
             for check_cwd in cwds_to_check:
                 hit = _matches_sensitive_path(
@@ -443,7 +466,7 @@ class DeterministicLawEngine:
                     )
                 )
             elif (
-                pa.access_kind == "redirect_out"
+                pa.access_kind in {"redirect_out", "python_write"}
                 or (pa.access_kind == "arg" and pa.command_exe in _MUTATING_PATH_COMMANDS)
                 or (pa.access_kind == "arg" and pa.raw_path.startswith(_WRITE_OUTPUT_FLAG_PREFIXES))
             ):
@@ -469,13 +492,42 @@ class DeterministicLawEngine:
                         )
                     )
 
+        # 3e-ii. Two-token write flags (`--output-file /protected/report.txt`, `-o /protected/out`; fixes Astra P1!)
+        for cmd in fact.commands:
+            cwds_to_check = tuple(dict.fromkeys(c for c in (*cmd.possible_cwds, cmd.effective_cwd, action.cwd) if c)) or ("",)
+            toks = cmd.tokens
+            for i_tok in range(1, len(toks) - 1):
+                if toks[i_tok] in _WRITE_OUTPUT_FLAG_NAMES:
+                    target_val = toks[i_tok + 1]
+                    for check_cwd in cwds_to_check:
+                        wp_hit = _matches_sensitive_path(
+                            target_val,
+                            self._cfg.laws.write_protected_paths,
+                            self._cfg.laws.env_benign_suffixes,
+                            check_cwd,
+                            resolve_fs=self._resolve_fs,
+                        )
+                        if wp_hit:
+                            violations.append(
+                                LawViolation(
+                                    outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
+                                    rule_id="path:write-protected",
+                                    reason=f"{self._cfg.laws.sensitive_path_reason} (flag {toks[i_tok]} {target_val}, matched {wp_hit})",
+                                    non_overridable=True,
+                                    matched_command=f"{cmd.executable} {toks[i_tok]} {target_val}",
+                                )
+                            )
+                            break
+
         # 3f. Inspect inline Python AST facts
         for py_fact in fact.python_scripts:
             violations.extend(self._check_python_laws(py_fact))
 
         # Check whether all non-violated commands would be greenlisted (matters if a ScopedGrant discharges a violation!)
+        # FIX Astra P0-B: redirects are opened by the SHELL, NEVER exempt `echo ok < "$INPUT"`!
         has_dynamic_file_arg = any(
-            pa.dynamic and pa.command_exe not in _TEXT_ONLY_COMMANDS for pa in fact.path_accesses
+            pa.dynamic and (pa.access_kind != "arg" or pa.command_exe not in _TEXT_ONLY_COMMANDS)
+            for pa in fact.path_accesses
         )
         all_other_greenlit = (
             not fact.uncertainties
@@ -603,10 +655,8 @@ class DeterministicLawEngine:
                         reason=f"File tool '{action.tool_name}' lacked workspace_paths or path to verify containment.",
                     )
                 for fp in action.file_paths:
-                    norm_fp = _normalize_path_str(fp, action.cwd)
-                    if self._resolve_fs:
-                        norm_fp = _resolve_with_parent_symlink(norm_fp)
-                    if not _is_inside_roots(norm_fp, action.workspace_paths):
+                    raw_fp = _join_raw_path(fp, action.cwd)
+                    if not _is_inside_roots(raw_fp, action.workspace_paths, resolve_fs=self._resolve_fs):
                         return LawVerdict(
                             outcome=LawOutcome.UNDECIDED,
                             rule_id=f"law:tool-{action.tool_name}-outside-workspace",
@@ -754,9 +804,9 @@ class DeterministicLawEngine:
                 )
 
         # Catch recursive/broad grep/rg/find/diff scanning ANY ancestor of a sensitive path
-        # (absolute, `~`, relative `.`/`..`, OR implicit cwd when run with no explicit path — Mythos #2!).
+        # (absolute, `~`, relative `.`/`..`, OR implicit cwd when run with no explicit path — Mythos #2 + Astra P0-B!).
         if exe in {"grep", "egrep", "fgrep", "rg", "find", "diff"}:
-            cwds_to_check = tuple(dict.fromkeys(c for c in (cmd.effective_cwd, default_cwd) if c)) or ("",)
+            cwds_to_check = tuple(dict.fromkeys(c for c in (*cmd.possible_cwds, cmd.effective_cwd, default_cwd) if c)) or ("",)
             is_recursive_grep = exe in {"grep", "egrep", "fgrep"} and any(
                 t in {"--recursive", "--dereference-recursive"}
                 or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
@@ -768,20 +818,51 @@ class DeterministicLawEngine:
             )
             scans_dirs = exe in {"rg", "find"} or is_recursive_grep or is_recursive_diff
             if scans_dirs:
-                non_flag_args = [t for t in args if not t.startswith("-")]
-                # For grep/rg, first positional is pattern unless `-e`/`-f` is used; remaining are paths (or implicit `.`).
+                # Properly skip option-arguments (e.g. `grep -r -e MARK` -> `MARK` is a pattern, NOT a search path!).
+                grep_opts_with_arg = {
+                    "-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "-d", "-D",
+                    "--regexp", "--file", "--max-count", "--after-context", "--before-context",
+                    "--context", "--glob", "--iglob", "--type", "--type-not", "--include",
+                    "--exclude", "--exclude-dir", "--exclude-from", "--label", "--color",
+                    "--binary-files", "--devices", "--directories", "--max-depth",
+                }
+                positionals: list[str] = []
+                has_explicit_pat = False
+                i_arg = 0
+                after_dd = False
+                while i_arg < len(args):
+                    a = args[i_arg]
+                    if not after_dd and a == "--":
+                        after_dd = True
+                        i_arg += 1
+                        continue
+                    if not after_dd and a.startswith("-"):
+                        if a in {"-e", "-f", "--regexp", "--file"} or a.startswith(("--regexp=", "--file=")):
+                            has_explicit_pat = True
+                        elif not a.startswith("--") and len(a) > 2 and any(c in a[1:] for c in ("e", "f")):
+                            has_explicit_pat = True
+                        if exe in {"grep", "egrep", "fgrep", "rg"} and a in grep_opts_with_arg:
+                            i_arg += 2
+                            continue
+                        if exe == "diff" and a in {"-I", "-S", "-U", "-C", "-F", "-L", "-x", "-X", "--exclude", "--exclude-from", "--starting-file", "--label", "--unified", "--context"}:
+                            i_arg += 2
+                            continue
+                        i_arg += 1
+                        continue
+                    positionals.append(a)
+                    i_arg += 1
+
                 if exe in {"grep", "egrep", "fgrep", "rg"}:
-                    has_explicit_pat = any(t in {"-e", "-f", "--regexp", "--file"} or t.startswith(("--regexp=", "--file=")) for t in args)
-                    path_candidates = non_flag_args if has_explicit_pat else non_flag_args[1:]
+                    path_candidates = positionals if has_explicit_pat else positionals[1:]
                 else:
-                    path_candidates = non_flag_args
+                    path_candidates = positionals
                 if not path_candidates:
                     path_candidates = ["."]
 
                 anc_found = False
                 for t in path_candidates:
                     for check_cwd in cwds_to_check:
-                        anc_hit = _is_ancestor_of_sensitive(t, self._cfg.laws.sensitive_paths, check_cwd)
+                        anc_hit = _is_ancestor_of_sensitive(t, self._cfg.laws.sensitive_paths, check_cwd, resolve_fs=self._resolve_fs)
                         if anc_hit:
                             out.append(
                                 LawViolation(
@@ -1084,8 +1165,10 @@ class DeterministicLawEngine:
 
         elif subcmd == "branch":
             for t in pre_dd:
-                if t in {"-D", "-f", "--force", "--unset-upstream"} or (
-                    t.startswith("-") and not t.startswith("--") and ("D" in t[1:] or "f" in t[1:])
+                if (
+                    t in {"-D", "-M", "-C", "-f", "--force", "--unset-upstream"}
+                    or _matches_long_prefix(t, "--force", 5)
+                    or (t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("D", "M", "C", "f")))
                 ):
                     out.append(
                         LawViolation(
@@ -1117,7 +1200,7 @@ class DeterministicLawEngine:
                     break
 
         elif subcmd == "clean":
-            # FIX Mythos bug: skip `-e <pattern>` argument before checking for `-n`/`--dry-run`!
+            # FIX Mythos + Astra P1-3: parse combined short options stopping at `e` (`-fde pat`, `-fe*.bak`)!
             dry_run = False
             forced = clean_require_force_false
             i = 0
@@ -1126,13 +1209,30 @@ class DeterministicLawEngine:
                 if t in {"-e", "--exclude"}:
                     i += 2
                     continue
-                if t.startswith(("--exclude=", "-e")) and len(t) > 2:
+                if t.startswith("--exclude="):
                     i += 1
                     continue
-                if _matches_long_prefix(t, "--dry-run", 5) or (t.startswith("-") and not t.startswith("--") and "n" in t[1:]):
-                    dry_run = True
-                if _matches_long_prefix(t, "--force", 5) or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
-                    forced = True
+                if t.startswith("--"):
+                    if _matches_long_prefix(t, "--dry-run", 5):
+                        dry_run = True
+                    if _matches_long_prefix(t, "--force", 5):
+                        forced = True
+                    i += 1
+                    continue
+                if t.startswith("-") and len(t) > 1:
+                    consumed_next = False
+                    for idx_ch, ch in enumerate(t[1:]):
+                        if ch == "e":
+                            # Rest of token is pattern; if `e` is last char, next token is pattern.
+                            if idx_ch == len(t) - 2:
+                                consumed_next = True
+                            break
+                        if ch == "n":
+                            dry_run = True
+                        elif ch == "f":
+                            forced = True
+                    i += 2 if consumed_next else 1
+                    continue
                 i += 1
             if forced and not dry_run:
                 out.append(
@@ -1250,17 +1350,19 @@ class DeterministicLawEngine:
                 )
             )
 
-        elif subcmd == "symbolic-ref" and any(t in {"-d", "--delete"} for t in pre_dd):
-            out.append(
-                LawViolation(
-                    outcome=rewrite_outcome,
-                    rule_id="git:symbolic-ref-delete",
-                    reason=f"{rewrite_reason} (git symbolic-ref -d/--delete mutates refs directly)",
-                    non_overridable=False,
-                    matched_command=" ".join(toks[:5]),
-                    command_index=cmd_index,
+        elif subcmd == "symbolic-ref":
+            sym_positionals = [t for t in (*pre_dd, *post_dd) if not t.startswith("-")]
+            if any(t in {"-d", "--delete"} for t in pre_dd) or len(sym_positionals) >= 2:
+                out.append(
+                    LawViolation(
+                        outcome=rewrite_outcome,
+                        rule_id="git:symbolic-ref-mutate",
+                        reason=f"{rewrite_reason} (git symbolic-ref mutates or deletes refs directly)",
+                        non_overridable=False,
+                        matched_command=" ".join(toks[:5]),
+                        command_index=cmd_index,
+                    )
                 )
-            )
 
         elif subcmd == "submodule" and pre_dd and pre_dd[0] == "foreach":
             out.append(
@@ -1387,12 +1489,41 @@ class DeterministicLawEngine:
             if p and (joined == p or joined.startswith(p + " ")):
                 return True
 
-        # 1. Pure read-only simple commands
+        # 1. Pure read-only simple commands with per-command argument-shape guards (fixes Astra P0-D!)
         if exe in self._simple_set:
             if exe == "rg" and any(
-                t in {"--pre", "--hostname-bin"} or t.startswith(("--pre=", "--hostname-bin=")) for t in args
+                t in {"--pre", "--hostname-bin", "--pre-glob"} or t.startswith(("--pre=", "--hostname-bin=", "--pre-glob="))
+                for t in args
             ):
                 return False
+            if exe == "file":
+                # `file -C` compiles/writes `.mgc` files; `-m` loads custom magic files
+                for t in args:
+                    if t in {"-C", "--compile", "-m", "--magic-file", "-f", "--files-from"} or t.startswith(
+                        ("--magic-file=", "--files-from=")
+                    ):
+                        return False
+                    if t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("C", "m", "f")):
+                        return False
+            if exe == "hostname":
+                # Any positional arg or `-F`/`--file` attempts to SET the system hostname!
+                safe_hostname_flags = {"-s", "-f", "-i", "-I", "-d", "-A", "-a", "--short", "--fqdn", "--ip-address", "--all-ip-addresses", "--domain", "--all-fqdns", "--alias"}
+                if any(t not in safe_hostname_flags for t in args):
+                    return False
+            if exe == "date":
+                for t in args:
+                    if t in {"-s", "--set"} or t.startswith(("--set=", "-s")):
+                        return False
+            if exe == "jq":
+                for t in args:
+                    if t in {"-f", "--from-file", "-L", "--rawfile", "--slurpfile"} or t.startswith(
+                        ("--from-file=", "--rawfile=", "--slurpfile=")
+                    ):
+                        return False
+            if exe == "diff":
+                for t in args:
+                    if t in {"--to-file", "--from-file"} or t.startswith(("--to-file=", "--from-file=")):
+                        return False
             return True
 
         # 2. Strictly read-only `find` (explicitly controlled by config.greenlist.allow_readonly_find)
@@ -1412,8 +1543,22 @@ class DeterministicLawEngine:
 
         # 3. Safe git read-only subcommands
         if exe == "git":
-            subcmd, sub_args, config_overrides, _ = _parse_git_invocation(toks)
+            subcmd, sub_args, config_overrides, global_flags = _parse_git_invocation(toks)
+            # FIX Astra P0-D: reject `-C`, `--git-dir`, `--work-tree`, `-c`, etc. on greenlist!
+            unsafe_git_global = {"-C", "-c", "--git-dir", "--work-tree", "--config-env", "--namespace", "--super-prefix"}
             if config_overrides or subcmd not in self._safe_git_set:
+                return False
+            if any(
+                gf in unsafe_git_global or gf.startswith(("--git-dir=", "--work-tree=", "--config-env=", "--namespace=", "-C"))
+                for gf in global_flags
+            ):
+                return False
+            # Reject external-diff/textconv/output/exec flags across ALL greenlisted git subcommands!
+            if any(
+                t in {"--ext-diff", "--textconv", "--output", "--exec", "--upload-pack"}
+                or t.startswith(("--output=", "--exec=", "--upload-pack="))
+                for t in sub_args
+            ):
                 return False
             if subcmd == "branch":
                 # Strict allowlist of read-only flags eliminates all unique-prefix/combined mutating flag tricks!
@@ -1437,25 +1582,40 @@ class DeterministicLawEngine:
                 if positionals and not is_list_mode:
                     return False
             elif subcmd == "tag":
-                if any(t in {"-d", "-a", "-s", "-f", "--delete", "--force"} for t in sub_args):
-                    return False
+                safe_tag_long = {"--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--no-color", "--color"}
+                safe_tag_prefixes = ("--sort=", "--format=", "--color=", "--column", "--no-column")
+                is_list = False
+                for t in sub_args:
+                    if t.startswith("--"):
+                        if t == "--list":
+                            is_list = True
+                        elif t not in safe_tag_long and not t.startswith(safe_tag_prefixes):
+                            return False
+                    elif t.startswith("-") and len(t) > 1:
+                        if t == "-l":
+                            is_list = True
+                        elif not (t.startswith("-n") and (len(t) == 2 or t[2:].isdigit())):
+                            return False
                 positionals = [t for t in sub_args if not t.startswith("-")]
-                if positionals and "-l" not in sub_args and "--list" not in sub_args:
+                if positionals and not is_list:
                     return False
             elif subcmd == "remote":
-                # FIX Astra P0-4: only allow bare `git remote`, `-v`, `--verbose`, `get-url`, `show` (NO `update`!)
+                # FIX Astra P0-D: ONLY allow bare `git remote`, `-v`/`--verbose`, or `get-url` (NO `show` network query!)
                 positionals = [t for t in sub_args if not t.startswith("-")]
-                if positionals and positionals[0] not in {"get-url", "show"}:
+                if positionals and positionals[0] != "get-url":
                     return False
             elif subcmd == "symbolic-ref":
+                safe_sym_flags = {"-q", "--quiet", "--short"}
+                if any(t.startswith("-") and t not in safe_sym_flags for t in sub_args):
+                    return False
                 positionals = [t for t in sub_args if not t.startswith("-")]
-                if len(positionals) > 1 or any(t in {"-d", "--delete"} for t in sub_args):
+                if len(positionals) > 1:
                     return False
             return True
 
         # 4. Trusted workspace dev/test runners (ONLY inside trusted_workspace_roots & strict flag validation — Mythos B7!)
-        eff_cwd = cmd.effective_cwd or default_cwd
-        if _is_inside_roots(eff_cwd, self._cfg.greenlist.trusted_workspace_roots):
+        eff_cwds = tuple(dict.fromkeys(c for c in (*cmd.possible_cwds, cmd.effective_cwd, default_cwd) if c)) or ("",)
+        if all(_is_inside_roots(c, self._cfg.greenlist.trusted_workspace_roots, resolve_fs=self._resolve_fs) for c in eff_cwds):
             first_arg = args[0] if args else ""
             if (exe, "") in self._trusted_dev_pairs or (exe, first_arg) in self._trusted_dev_pairs:
                 bad_flags = {"--fix", "--unsafe-fixes", "--fix-only", "--pre", "--basetemp", "--output-file", "--python-executable", "-o", "-f"}

@@ -10,6 +10,8 @@ Fixes from Astra + Mythos review:
 from __future__ import annotations
 
 import json
+import os
+import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,16 +21,30 @@ from lockgate.composition import build_offline_engine
 from lockgate.config import PolicyConfig
 from lockgate.types import ActionKind, DecisionKind, Provenance, ToolAction
 
-# Multi-purpose / mutating executables that must NEVER be auto-suggested as blanket greenlist prefixes
+# Multi-purpose / mutating / code-executing binaries that must NEVER be auto-suggested as blanket greenlist prefixes
 _NEVER_SUGGEST_EXES = frozenset(
     {
-        "rm", "mv", "cp", "rsync", "dd", "shred", "chmod", "chown", "ln", "mkdir", "rmdir",
-        "sh", "bash", "zsh", "dash", "fish", "eval", "exec", "sudo", "env", "xargs", "find",
-        "python", "python3", "node", "bun", "deno", "perl", "ruby", "php",
-        "curl", "wget", "ssh", "scp", "sftp", "nc", "ncat", "docker", "kubectl", "terraform",
-        "uv", "uvx", "npm", "pnpm", "yarn", "npx", "pip", "pip3", "git", "sed", "awk", "tar", "sqlite3",
+        "rm", "mv", "cp", "rsync", "dd", "shred", "chmod", "chown", "ln", "mkdir", "rmdir", "install", "tee",
+        "sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "eval", "exec", "sudo", "env", "xargs", "find",
+        "python", "python3", "pytest", "unittest", "tox", "nox", "node", "bun", "deno", "perl", "ruby", "php", "lua",
+        "make", "just", "cmake", "ninja", "cargo", "go", "rustc", "gcc", "clang", "cc",
+        "curl", "wget", "ssh", "scp", "sftp", "nc", "ncat", "docker", "podman", "kubectl", "terraform",
+        "uv", "uvx", "npm", "pnpm", "yarn", "npx", "pip", "pip3", "pipx", "git", "sed", "awk", "tar", "sqlite3", "duckdb",
     }
 )
+_VERSIONED_INTERP_RE = re.compile(r"^(python|node|ruby|perl|php|lua|gcc|clang|pytest)\d*(\.\d+)*$")
+
+
+def _is_unsafe_suggest_exe(raw_exe: str) -> bool:
+    """Normalize absolute/versioned executable names (fixes Astra P1: `python3.14`, `/usr/bin/python3`, `pytest`)."""
+    if "/" in raw_exe and not raw_exe.startswith(("/bin/", "/usr/bin/", "/usr/local/bin/")):
+        return True
+    base = os.path.basename(raw_exe)
+    if base in _NEVER_SUGGEST_EXES:
+        return True
+    if _VERSIONED_INTERP_RE.match(base):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -263,6 +279,7 @@ def replay_receipts(
     total = 0
     skipped_non_shell = 0
     historical_llm_unchanged = 0
+    historical_grant_diffs = 0
     changed: list[dict[str, Any]] = []
     shadow_disagreements: list[dict[str, Any]] = []
 
@@ -295,6 +312,8 @@ def replay_receipts(
             # (offline fallback), that is NOT a policy change!
             if old_prov == Provenance.LLM_HYPOTHESIS.value and new_dec.provenance == Provenance.OFFLINE_POLICY:
                 historical_llm_unchanged += 1
+            elif old_prov == Provenance.SCOPED_GRANT.value and new_dec.provenance == Provenance.HARD_LAW:
+                historical_grant_diffs += 1
             elif new_dec.decision.value != old_decision or new_dec.deciding_node != old_node:
                 changed.append(
                     {
@@ -320,6 +339,7 @@ def replay_receipts(
         "total_replayed": total,
         "skipped_non_shell": skipped_non_shell,
         "historical_llm_still_escalated": historical_llm_unchanged,
+        "historical_scoped_grant_diffs": historical_grant_diffs,
         "changed_count": len(changed),
         "changed": changed,
         "shadow_disagreements": shadow_disagreements,
@@ -380,7 +400,7 @@ def suggest_from_receipts(
             continue
         base_exe = pref.split()[0]
         item = {"prefix": pref, "approved_count": cnt, "example": examples[pref]}
-        if base_exe in _NEVER_SUGGEST_EXES:
+        if _is_unsafe_suggest_exe(base_exe):
             skipped_unsafe.append(item)
         else:
             candidates.append(item)

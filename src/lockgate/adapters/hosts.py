@@ -34,6 +34,20 @@ _CLAUDE_PATH_REQUIRED_TOOLS = frozenset({"Read", "Write", "Edit", "MultiEdit", "
 _PI_FILE_TOOLS = frozenset({"read", "write", "edit", "grep", "find", "ls"})
 _PI_PATH_REQUIRED_TOOLS = frozenset({"read", "write", "edit"})
 
+def _extract_cwd(args: dict[str, Any], payload: dict[str, Any], *, arg_key: str) -> tuple[str, str | None]:
+    """Validate cwd strictly as str when provided (rejects int/list/dict — fixes Astra P1 host validation!)."""
+    for src_name, val in ((arg_key, args.get(arg_key)), ("cwd", payload.get("cwd"))):
+        if val is None or val == "":
+            continue
+        if not isinstance(val, str):
+            return "", f"Field '{src_name}' must be str, got {type(val).__name__}"
+        return val, None
+    return "", None
+
+
+_SAFE_INTERACTIVE_CONFIRMATIONS = frozenset({"y", "n", "yes", "no"})
+
+
 _PATH_KEYS = ("Path", "path", "file_path", "filePath", "notebook_path", "TargetFile", "DirectoryPath", "SearchPath", "AbsolutePath")
 
 
@@ -79,8 +93,16 @@ class AgyHostAdapter:
                 schema_error=f"Expected dict for toolCall.args, got {type(raw_args).__name__}",
             )
 
-        # FIX Mythos F6: prefer command's explicit `args.Cwd` over session `payload.cwd`!
-        cwd = str(args.get("Cwd") or payload.get("cwd") or "")
+        # FIX Mythos F6 + Astra P1: prefer command's explicit `args.Cwd` and reject non-string Cwd!
+        cwd, cwd_err = _extract_cwd(args, payload, arg_key="Cwd")
+        if cwd_err:
+            return ToolAction(
+                host=self.host_name,
+                tool_name=tool_name,
+                kind=ActionKind.OTHER_TOOL,
+                schema_error=cwd_err,
+                raw_args=args,
+            )
         workspaces = tuple(str(p) for p in (payload.get("workspacePaths") or []) if isinstance(p, str))
         conv_id = str(payload.get("conversationId") or "")
         root_conv_id = str(payload.get("rootConversationId") or conv_id)
@@ -118,8 +140,17 @@ class AgyHostAdapter:
 
         if tool_name == "manage_task" and str(args.get("Action") or "") == "send_input":
             inp = args.get("Input")
-            # Short non-command interactive confirmations (`y\n`, `n\n`) stay passthrough; shell-like input is inspected.
-            if isinstance(inp, str) and len(inp.strip()) > 2:
+            if not isinstance(inp, str):
+                return ToolAction(
+                    host=self.host_name,
+                    tool_name=tool_name,
+                    kind=ActionKind.OTHER_TOOL,
+                    cwd=cwd,
+                    schema_error=f"manage_task send_input Input must be str, got {type(inp).__name__}",
+                    raw_args=args,
+                )
+            # Only exact y/n/yes/no confirmations stay passthrough; ALL other non-empty input is inspected as shell!
+            if inp.strip().lower() not in _SAFE_INTERACTIVE_CONFIRMATIONS and inp.strip():
                 return ToolAction(
                     host=self.host_name,
                     tool_name=tool_name,
@@ -196,7 +227,15 @@ class ClaudeCodeHostAdapter:
                 schema_error=f"Expected dict for tool_input, got {type(raw_args).__name__}",
             )
 
-        cwd = str(args.get("cwd") or payload.get("cwd") or "")
+        cwd, cwd_err = _extract_cwd(args, payload, arg_key="cwd")
+        if cwd_err:
+            return ToolAction(
+                host=self.host_name,
+                tool_name=tool_name,
+                kind=ActionKind.OTHER_TOOL,
+                schema_error=cwd_err,
+                raw_args=args,
+            )
         conv_id = str(payload.get("session_id") or "")
         root_conv_id = str(payload.get("agent_id") or conv_id)
         transcript = str(payload.get("transcript_path") or "")
@@ -279,7 +318,15 @@ class PiHostAdapter:
                 schema_error=f"Expected dict for pi tool args, got {type(raw_args).__name__}",
             )
 
-        cwd = str(args.get("cwd") or payload.get("cwd") or "")
+        cwd, cwd_err = _extract_cwd(args, payload, arg_key="cwd")
+        if cwd_err:
+            return ToolAction(
+                host=self.host_name,
+                tool_name=tool_name,
+                kind=ActionKind.OTHER_TOOL,
+                schema_error=cwd_err,
+                raw_args=args,
+            )
         conv_id = str(payload.get("sessionId") or payload.get("session_id") or "")
         transcript = str(payload.get("transcriptPath") or payload.get("sessionFile") or "")
         last_user = str(payload.get("lastUserInput") or "")

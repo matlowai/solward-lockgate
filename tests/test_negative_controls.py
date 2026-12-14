@@ -223,9 +223,7 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("git clean --forc -d", DecisionKind.DENY, "delete:git-clean-force")
         self.assertHardLaw("git commit --amen -m x", DecisionKind.FORCE_ASK, "git:commit-amend")
         self.assertHardLaw("git fetch --upload-pack='rm -rf /' origin", DecisionKind.FORCE_ASK, "git:fetch-exec-or-write")
-        dec_br, _, probe_br = self._probe("git branch -r -Mq old other", cwd="/mnt/work/AI/sample-project")
-        self.assertNotEqual(dec_br.provenance, Provenance.GREENLIST)
-        self.assertEqual(len(probe_br.calls), 1)
+        self.assertHardLaw("git branch -r -Mq old other", DecisionKind.FORCE_ASK, "git:branch-force", cwd="/mnt/work/AI/sample-project")
         # Mythos sign-off 3 final fixes:
         # 1. Failed/skipped `cd` desync still checked against initial cwd
         self.assertHardLaw("cd /nonexistent; cat .ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=os.path.expanduser("~"))
@@ -236,9 +234,7 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("grep -r ''", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=os.path.expanduser("~"))
         self.assertHardLaw("diff -rN /mnt /var/empty", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
         # 3. `git branch -r --mov --forc` & `rg --hostname-bin`
-        dec_bm, _, probe_bm = self._probe("git branch -r --mov --forc old other", cwd="/mnt/work/AI/sample-project")
-        self.assertNotEqual(dec_bm.provenance, Provenance.GREENLIST)
-        self.assertEqual(len(probe_bm.calls), 1)
+        self.assertHardLaw("git branch -r --mov --forc old other", DecisionKind.FORCE_ASK, "git:branch-force", cwd="/mnt/work/AI/sample-project")
         self.assertHardLaw("rg --hostname-bin ./evil.sh foo .", DecisionKind.FORCE_ASK, "exec:rg-pre")
         # 4. Pathological brace tokens must parse in linear time (zero ReDoS)
         import time
@@ -306,6 +302,9 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
             '{"status":"SUCCESS","structured_output":{"decision":"allow","confidence":0.9}}',
             '{"status":"SUCCESS","structured_output":{"decision":"allow","confidence":0.9,"reason":"ok","extra":1}}',
             '{"is_error":true,"structured_output":{"decision":"allow","confidence":0.9,"reason":"ok"}}',
+            '{"is_error":1,"type":"result","subtype":"success","structured_output":{"decision":"allow","confidence":0.9,"reason":"ok"}}',
+            '{"is_error":false,"type":"result","subtype":"error_max_turns","structured_output":{"decision":"allow","confidence":0.9,"reason":"ok"}}',
+            '{"structured_output":{"decision":"allow","confidence":0.9,"reason":"ok"}}',
             '{"status":"ERROR","structured_output":{"decision":"allow","confidence":0.9,"reason":"ok"}}',
         ]
         for raw in bad_payloads:
@@ -313,6 +312,109 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
                 hyp = parse_strict_judge_response(raw, "test-model", 1.0)
                 self.assertEqual(hyp.proposed_decision, DecisionKind.FORCE_ASK)
                 self.assertIsNotNone(hyp.error)
+        # Positive Claude CLI envelope must pass
+        good_claude = '{"type":"result","subtype":"success","is_error":false,"structured_output":{"decision":"allow","confidence":0.9,"reason":"safe"}}'
+        hyp_ok = parse_strict_judge_response(good_claude, "claude:opus:low", 1.0)
+        self.assertEqual(hyp_ok.proposed_decision, DecisionKind.ALLOW)
+        self.assertIsNone(hyp_ok.error)
+
+    def test_astra_signoff_p0a_to_p0d_and_p1_regressions(self) -> None:
+        """Close EVERY P0-A..P0-D and P1 blocker from GPT-6.3-Astra sign-off review."""
+        home = os.path.expanduser("~")
+        # P0-A: executable-bearing arithmetic expansion MUST NOT disappear or greenlist!
+        dec_p0a, _, probe_p0a = self._probe('echo $((1 + "$(printf 7)"))', cwd="/mnt/work/AI/sample-project")
+        self.assertNotEqual(dec_p0a.provenance, Provenance.GREENLIST)
+        self.assertEqual(len(probe_p0a.calls), 1)
+        self.assertHardLaw('echo $((1 + "$(rm -rf ./src)"))', DecisionKind.DENY, "delete:rm-recursive")
+
+        # P0-B: protected-path enforcement gaps
+        self.assertHardLaw("grep -f.env.review sample.txt", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt/work/AI/sample-project")
+        dec_redir, _, probe_redir = self._probe('echo ok < "$INPUT"', cwd="/mnt/work/AI/sample-project")
+        self.assertNotEqual(dec_redir.provenance, Provenance.GREENLIST)
+        self.assertEqual(len(probe_redir.calls), 1)
+        self.assertHardLaw(
+            "cd ~; false && cd /tmp; cat .config/solward-lockgate/policy.toml",
+            DecisionKind.FORCE_ASK,
+            "path:sensitive-command-arg",
+            cwd="/mnt/work/AI/sample-project",
+        )
+        self.assertHardLaw("grep -r -e MARK", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=home)
+
+        # P0-C: POSIX symlink resolution BEFORE `..` normalization (`link/../new.txt`)
+        with tempfile.TemporaryDirectory() as td:
+            prot_dir = Path(td) / "protected_root"
+            nested = prot_dir / "nested"
+            repo = Path(td) / "repo"
+            nested.mkdir(parents=True)
+            repo.mkdir(parents=True)
+            (repo / "link").symlink_to(nested)
+
+            raw_cfg = tomllib.loads(DEFAULT_POLICY.read_text(encoding="utf-8"))
+            raw_cfg["laws"]["sensitive_paths"].append(str(prot_dir))
+            pol_path = Path(td) / "pol.toml"
+            # Write minimal modified policy via simple line replacement on sensitive_paths
+            pol_text = DEFAULT_POLICY.read_text(encoding="utf-8").replace(
+                '"~/.ssh",', f'"~/.ssh",\n  "{prot_dir}",'
+            )
+            pol_path.write_text(pol_text, encoding="utf-8")
+            eng, _, probe = build_probe_engine(policy_path=pol_path)
+
+            # Shell read through `link/../new.txt` -> FORCE_ASK (NOT greenlist!)
+            dec_sh, _ = eng.evaluate_action(
+                ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="cat link/../new.txt", cwd=str(repo))
+            )
+            self.assertEqual(probe.calls, [])
+            self.assertEqual(dec_sh.decision, DecisionKind.FORCE_ASK)
+            self.assertEqual(dec_sh.provenance, Provenance.HARD_LAW)
+
+            # Non-shell write_file through `link/../new.txt` -> FORCE_ASK (NOT passthrough!)
+            dec_wr, _ = eng.evaluate_action(
+                ToolAction(host="agy", tool_name="write_file", kind=ActionKind.FILE_ACCESS, file_paths=("link/../new.txt",), cwd=str(repo), workspace_paths=(str(repo),))
+            )
+            self.assertEqual(dec_wr.decision, DecisionKind.FORCE_ASK)
+            self.assertEqual(dec_wr.provenance, Provenance.HARD_LAW)
+
+        # P0-D: greenlist side-effect rejections
+        for bad_gl in (
+            "file -C -m fixture.magic",
+            "git remote show origin",
+            "git diff --ext-diff",
+            "git -C ../peer status",
+            "hostname sample",
+            "date -s 12:00",
+            "jq -f filter.jq data.json",
+        ):
+            with self.subTest(cmd=bad_gl):
+                dec, _, probe = self._probe(bad_gl, cwd="/mnt/work/AI/sample-project")
+                self.assertNotEqual(dec.provenance, Provenance.GREENLIST, f"Must not greenlist: {bad_gl}")
+                self.assertEqual(len(probe.calls), 1)
+
+        # P1: parser budgets (depth > 6 & node budget > 2048) MUST fail closed!
+        deep_cmd = "echo " + "$(" * 8 + "echo hi" + ")" * 8
+        dec_deep, _, probe_deep = self._probe(deep_cmd, cwd="/mnt/work/AI/sample-project")
+        self.assertEqual(probe_deep.calls, [])
+        self.assertEqual(dec_deep.decision, DecisionKind.FORCE_ASK)
+        self.assertEqual(dec_deep.provenance, Provenance.FAIL_CLOSED)
+
+        wide_cmd = "echo " + " ".join(["x"] * 2060)
+        dec_wide, _, probe_wide = self._probe(wide_cmd, cwd="/mnt/work/AI/sample-project")
+        self.assertEqual(probe_wide.calls, [])
+        self.assertEqual(dec_wide.decision, DecisionKind.FORCE_ASK)
+        self.assertEqual(dec_wide.provenance, Provenance.FAIL_CLOSED)
+
+        # P1: deletion dominance over incomplete parse + combined git clean + git branch -M + symbolic-ref + write-protection
+        self.assertHardLaw("rm -rf ./src && python3 -c '('", DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw("git clean -fde notes", DecisionKind.DENY, "delete:git-clean-force")
+        self.assertHardLaw("git branch -M a b", DecisionKind.FORCE_ASK, "git:branch-force")
+        self.assertHardLaw("git symbolic-ref HEAD refs/heads/other", DecisionKind.FORCE_ASK, "git:symbolic-ref-mutate")
+        self.assertHardLaw("ruff check --output-file /mnt/work/AI/solward-lockgate/report.txt", DecisionKind.FORCE_ASK, "path:write-protected", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("python3 -c \"open('/mnt/work/AI/solward-lockgate/report.txt', 'w')\"", DecisionKind.FORCE_ASK, "path:write-protected", cwd="/mnt/work/AI/sample-project")
+
+        # P0-E config bound: hook_deadline_seconds > 22 MUST raise ConfigError!
+        bad_deadline = tomllib.loads(DEFAULT_POLICY.read_text(encoding="utf-8"))
+        bad_deadline["engine"]["hook_deadline_seconds"] = 30
+        with self.assertRaises(ConfigError):
+            parse_policy_dict(bad_deadline)
 
     def test_fault_injection_disabling_laws_fails_check_controls(self) -> None:
         """Meta-test (Astra P0-8): prove `run_check_controls` catches broken Stage 1 laws."""

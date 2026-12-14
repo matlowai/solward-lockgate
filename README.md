@@ -19,22 +19,23 @@ Built after auditing `destructive_command_guard`, `cc-safety-net`, and `Dippy` l
 
 ## Quickstart (Pinned Non-Editable Install Recommended)
 
-Install into an isolated, non-editable venv so edits in your working checkout never affect the live security gate:
+Install into an isolated, non-editable venv (using `uv`, or a standard `pip` environment with build isolation enabled) so edits in your working checkout never affect the live security gate:
 
 ```bash
-python3 -m venv ~/.local/share/solward-lockgate/venv
-~/.local/share/solward-lockgate/venv/bin/pip install --no-build-isolation --no-deps /mnt/work/AI/solward-lockgate
+uv venv ~/.local/share/solward-lockgate/venv
+uv pip install --python ~/.local/share/solward-lockgate/venv/bin/python /mnt/work/AI/solward-lockgate
 ln -sf ~/.local/share/solward-lockgate/venv/bin/lockgate ~/.local/bin/lockgate
 
-# Create ~/.config/solward-lockgate/policy.toml (0600) and print the agy hooks.json snippet
+# Create ~/.config/solward-lockgate/policy.toml (0600) and print the supervised agy hooks.json snippet
 lockgate init
 
 # Validate schema + run built-in fault-detecting negative-control suite
 lockgate check
 ```
 
-*(Note on latency: in-process evaluation takes ~0.1–0.3 ms; full cold Python subprocess hook startup is ~75–80 ms on this hardware.)*
+*(Note on latency: in-process evaluation takes ~0.1–0.3 ms; full cold Python subprocess hook startup is ~75–80 ms on this hardware. `lockgate init` wraps the worker inside the zero-Python POSIX `/bin/sh` fail-closed supervisor `lockgate-hook-supervisor.sh` so crashes, missing modules, or timeouts still emit valid fail-closed JSON with exit code 0.)*
 
+```bash
 # Trace any command offline
 lockgate explain "git push --force-with-lease origin main"
 lockgate explain "ls -la && git status"
@@ -50,5 +51,5 @@ lockgate replay ~/.config/solward-lockgate/receipts.jsonl --policy ./policy.cand
 
 ```bash
 cd /mnt/work/AI/solward-lockgate
-python3 -m unittest discover -s tests -v
+PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```

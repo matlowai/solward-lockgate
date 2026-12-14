@@ -17,9 +17,11 @@ import math
 import os
 import secrets
 import signal
+import stat
 import subprocess
 import time
 
+from lockgate.adapters.receipt_jsonl import redact_text
 from lockgate.config import JudgeConfig
 from lockgate.types import (
     DecisionKind,
@@ -62,13 +64,14 @@ def _build_classifier_prompt(
         {
             "tool": action.tool_name,
             "cwd": context.cwd,
-            "command_line": action.command_line,
+            # FIX Astra P1 privacy: redact inline secrets before sending command/context to Stage 2 judge!
+            "command_line": redact_text(action.command_line),
             "parsed_executables": exes,
-            "output_redirects": redirects,
-            "parse_uncertainties": uncertainties,
+            "output_redirects": redact_text(redirects),
+            "parse_uncertainties": redact_text(uncertainties),
             "stage1_note": law_note,
-            "last_user_input_reference_only": context.last_user_input,
-            "recent_turns_reference_only": turns_block,
+            "last_user_input_reference_only": redact_text(context.last_user_input),
+            "recent_turns_reference_only": redact_text(turns_block),
         },
         ensure_ascii=False,
         indent=2,
@@ -105,12 +108,21 @@ def parse_strict_judge_response(stdout_text: str, model_id: str, elapsed_ms: flo
     if not isinstance(outer, dict):
         return fail("invalid_envelope", "Judge outer JSON was not an object")
 
-    # Reject error envelopes even if they somehow contain a result object!
-    if outer.get("is_error") is True:
-        return fail("envelope_error", "Judge CLI reported is_error=true")
+    # FIX Astra P1-5: strict outer envelope validation!
+    # Reject ANY truthy is_error (including 1/"true"), non-success subtype, AND require explicit positive success envelope.
+    if outer.get("is_error"):
+        return fail("envelope_error", f"Judge CLI reported is_error={outer.get('is_error')!r}")
     status = outer.get("status")
     if status is not None and status != "SUCCESS":
         return fail("envelope_status", f"Judge CLI reported non-SUCCESS status={status!r}")
+    subtype = outer.get("subtype")
+    if subtype is not None and subtype != "success":
+        return fail("envelope_subtype", f"Judge CLI reported non-success subtype={subtype!r}")
+
+    is_agy_success = status == "SUCCESS"
+    is_claude_success = outer.get("type") == "result" and subtype == "success" and outer.get("is_error") is False
+    if not (is_agy_success or is_claude_success):
+        return fail("missing_success_envelope", "Judge outer JSON lacked verified success status/subtype envelope")
 
     payload = outer.get("structured_output")
     if not isinstance(payload, dict):
@@ -144,9 +156,22 @@ def parse_strict_judge_response(stdout_text: str, model_id: str, elapsed_ms: flo
 
 
 def _prepare_neutral_cwd(path_str: str) -> str | None:
+    """Create/verify an empty, owner-owned, non-symlink neutral directory for Stage 2 judges."""
     expanded = os.path.expanduser(path_str)
     try:
-        os.makedirs(expanded, mode=0o700, exist_ok=True)
+        if os.path.lexists(expanded):
+            st = os.lstat(expanded)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return None
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                return None
+            # Refuse if directory contains unexpected repo/config files (.git, .claude, .gemini, CLAUDE.md, etc.)
+            if os.listdir(expanded):
+                return None
+            os.chmod(expanded, 0o700)
+        else:
+            os.makedirs(expanded, mode=0o700, exist_ok=True)
+            os.chmod(expanded, 0o700)
         return expanded
     except OSError:
         return None

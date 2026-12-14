@@ -247,8 +247,8 @@ def parse_policy_dict(data: dict[str, Any], source_path: str = "<memory>") -> Po
         raise ConfigError("engine.max_command_bytes must be >= 1024")
     if engine_cfg.max_ast_nodes < 32:
         raise ConfigError("engine.max_ast_nodes must be >= 32")
-    if engine_cfg.hook_deadline_seconds < 4:
-        raise ConfigError("engine.hook_deadline_seconds must be >= 4")
+    if engine_cfg.hook_deadline_seconds < 4 or engine_cfg.hook_deadline_seconds > 22:
+        raise ConfigError("engine.hook_deadline_seconds must be in [4, 22] (strictly under 25s host timeout)")
     if not engine_cfg.recursion_guard_env:
         raise ConfigError("engine.recursion_guard_env must be non-empty")
 

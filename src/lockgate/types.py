@@ -75,10 +75,11 @@ class PathAccessFact:
     """Pure observation of a path reference inside a command or redirect."""
 
     raw_path: str
-    access_kind: str  # arg | redirect_in | redirect_out | cd
+    access_kind: str  # arg | redirect_in | redirect_out | cd | python_write
     effective_cwd: str
     command_exe: str
     dynamic: bool = False
+    possible_cwds: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ class ParsedCommand:
     origin: str = "top"
     pipeline_id: int = -1
     effective_cwd: str = ""
+    possible_cwds: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,8 @@ class PythonScriptFact:
     observed_attrs: tuple[str, ...] = ()
     observed_subscripts: tuple[str, ...] = ()
     open_write_mode: bool = False
+    write_targets: tuple[str, ...] = ()
+    has_dynamic_write_target: bool = False
     parse_error: str | None = None
 
 

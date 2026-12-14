@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -18,14 +19,15 @@ _SECRET_PATTERNS = (
     re.compile(r"(AKIA[0-9A-Z]{16})"),
     re.compile(r"(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"),
     re.compile(r"(Bearer\s+[A-Za-z0-9._-]{16,})", re.IGNORECASE),
-    re.compile(r"((?:password|passwd|secret|token|api_key|apikey)\s*=\s*)([^\s'\"&;]+)", re.IGNORECASE),
+    # FIX Astra P1: redact BOTH quoted (`password="secret"`, `token='abc'`) and unquoted secret assignments!
+    re.compile(r"((?:password|passwd|secret|token|api_key|apikey|access_key|auth_token)\s*[=:]\s*)(?:\"[^\"]+\"|'[^']+'|[^\s'\"&;]+)", re.IGNORECASE),
 )
 
 
 def redact_text(text: str) -> str:
     out = text
     for pat in _SECRET_PATTERNS:
-        if pat.groups == 2:
+        if pat.groups == 1 and pat.pattern.startswith("((?:password"):
             out = pat.sub(r"\1[REDACTED]", out)
         else:
             out = pat.sub("[REDACTED]", out)
@@ -73,8 +75,9 @@ class JsonlReceiptAdapter:
             fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(data, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
+        except OSError as exc:
+            # Report receipt-write failure on stderr (never pollute stdout hook JSON!)
+            print(f"[lockgate:receipt-warn] Failed to write receipt to {p}: {exc}", file=sys.stderr)
 
 
 class NullReceiptAdapter:
