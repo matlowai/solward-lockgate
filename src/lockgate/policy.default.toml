@@ -1,0 +1,191 @@
+# solward-lockgate default policy contract (v0.2.0 — Astra + Mythos hardened).
+#
+# CONFIG REGIME (Solward discipline):
+#   - Every tunable lives here; there are ZERO hidden code defaults.
+#   - Missing, unknown, or out-of-range keys raise ConfigError and fail closed to force_ask.
+#   - Repo-local files (.lockgate, .dippy, .cc-safety-net) are NEVER loaded.
+#   - Bump policy_version whenever you change rules so receipts remain diffable.
+
+schema_version = 1
+policy_version = "0.2.0"
+
+[engine]
+max_recursion_depth = 6
+max_command_bytes = 65536
+max_ast_nodes = 2048
+# Single monotonic deadline for the entire hook process (must exceed judge.timeout_seconds
+# and stay comfortably under hooks.json timeout so fail-closed JSON is guaranteed before SIGKILL).
+hook_deadline_seconds = 22
+# What to return on parse failure, incomplete analysis, config error, or unhandled exception.
+# Must be "force_ask" or "deny" (never "allow").
+fail_closed_decision = "force_ask"
+# Env var used as recursion guard when invoking a Stage 2 CLI judge.
+# Disables FURTHER judge recursion only; NEVER disables Stage 1 laws.
+recursion_guard_env = "LOCKGATE_CLASSIFIER_ACTIVE"
+
+[laws]
+# Action for recursive/bulk deletion (rm -rf, rm -r -f, find -delete, git clean -fd, git rm -r,
+# rsync --delete, python shutil.rmtree, node fs.rmSync). Always non-overridable by grants.
+# Options: "deny" | "force_ask"
+recursive_delete_action = "deny"
+recursive_delete_reason = "Recursive or bulk deletion is blocked. Archive/move files to an _archive/ folder instead, or ask the operator explicitly in chat."
+# Whether deletes strictly inside /tmp/<subpath> are still blocked.
+block_tmp_deletes = true
+# Whether wildcard targets on `rm` (e.g. `rm *.py`) or >= bulk_delete_min_targets trigger bulk delete law.
+block_glob_deletes = true
+bulk_delete_min_targets = 4
+
+# Action for git history / ref / working-tree destructive rewrites.
+# Options: "deny" | "force_ask"
+git_history_rewrite_action = "force_ask"
+git_history_rewrite_reason = "Git history, ref, or working-tree rewrite detected — pause and confirm with the operator before proceeding."
+
+# Action for protected/sensitive paths across shell commands, redirects, and file tools.
+# Always non-overridable by grants.
+# Options: "deny" | "force_ask"
+sensitive_path_action = "force_ask"
+sensitive_path_reason = "Access to a protected sensitive path requires explicit operator approval."
+sensitive_paths = [
+  "/mnt/vault",
+  "~/.ssh",
+  "~/.aws",
+  "~/.gnupg",
+  "~/.config/solward-lockgate",
+  "~/.gemini/antigravity-cli/settings.json",
+  "~/.gemini/config/hooks.json",
+  "~/.claude/settings.json",
+  ".env",
+  ".git/config",
+  ".git/hooks",
+]
+# Write-protected paths: reading/testing is allowed, but ANY write/edit/redirect/mutation requires approval.
+write_protected_paths = [
+  "~/.bashrc",
+  "~/.zshrc",
+  "~/.profile",
+  "~/.local/share/solward-lockgate",
+  "/mnt/work/AI/solward-lockgate",
+]
+# Explicit benign template suffixes exempted from `.env.*` matching (e.g. `.env.example`).
+env_benign_suffixes = [".example", ".sample", ".template"]
+
+# Dangerous env vars that can hijack execution or tamper with Lockgate itself.
+dangerous_env_vars = [
+  "LOCKGATE_CLASSIFIER_ACTIVE",
+  "LOCKGATE_POLICY",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "BASH_ENV",
+  "ENV",
+  "PATH",
+  "NODE_OPTIONS",
+  "GIT_SSH_COMMAND",
+  "GIT_SSH",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_PAGER",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "PAGER",
+  "LESSOPEN",
+  "PROMPT_COMMAND",
+]
+# Explicit benign values allowed for otherwise-dangerous env vars (e.g. `PAGER=cat git log`).
+safe_env_var_values = { PAGER = ["cat", ""], GIT_PAGER = ["cat", ""] }
+
+[greenlist]
+# Tight, audited list of read-only commands (bare name or system /bin, /usr/bin ONLY — never ./ls!).
+# NOTE: `uniq` (writes 2nd positional arg) and `sort` (writes -o) are deliberately NOT in simple_commands.
+simple_commands = [
+  "cd", "ls", "ll", "la", "pwd", "whoami", "id", "uname", "hostname", "date", "uptime",
+  "echo", "true", "false", "basename", "dirname", "realpath", "readlink",
+  "cat", "head", "tail", "wc", "cut", "tr", "nl", "fold", "fmt",
+  "grep", "egrep", "fgrep", "diff", "cmp", "comm", "stat", "file", "du", "df",
+  "which", "type", "sha256sum", "md5sum", "b2sum", "cksum",
+  "ps", "pgrep", "free", "lscpu", "lsblk", "nvidia-smi", "jq",
+]
+# Allow strictly read-only `find` (ZERO -delete, -exec*, -ok*, -fprint*, -fls, no variable/glob sensitive match).
+allow_readonly_find = true
+# Safe git read-only subcommands (ONLY when no -c/--config-env/--output/--upload-pack/mutating flags appear).
+safe_git_subcommands = [
+  "status", "diff", "log", "show", "rev-parse", "rev-list", "describe",
+  "ls-files", "ls-tree", "cat-file", "merge-base", "blame", "shortlog",
+  "check-ignore", "symbolic-ref", "for-each-ref", "remote", "tag", "branch",
+]
+# Trusted workspace dev/test runners: ONLY greenlit when effective cwd is inside `trusted_workspace_roots`
+# AND no mutating flags (like `--fix`, `--unsafe-fixes`) are present.
+trusted_workspace_roots = ["/mnt/work"]
+trusted_dev_subcommands = [
+  ["pytest", ""],
+  ["cargo", "check"],
+  ["cargo", "test"],
+  ["cargo", "clippy"],
+  ["cargo", "metadata"],
+  ["cargo", "tree"],
+  ["go", "test"],
+  ["go", "vet"],
+  ["ruff", "check"],
+  ["mypy", ""],
+  ["rg", ""],
+]
+# Extra user-approved exact command prefixes (populated manually or via audited `lockgate harvest`).
+extra_allowed_prefixes = []
+# Non-shell tools auto-allowed by the hook ONLY when required path args are valid,
+# inside workspace_paths (when path-bearing), and NOT touching sensitive_paths.
+auto_allow_tools = [
+  "search_web",
+  "read_file",
+  "list_dir",
+  "grep_search",
+  "find_by_name",
+]
+
+[grants]
+# Optional user-controlled scoped grants JSON file (must be absolute or ~/..., never repo-local).
+# Empty string disables scoped grants.
+path = "~/.config/solward-lockgate/grants.json"
+
+[context]
+# ContextPort feeds recent conversation turns as REFERENCE_ONLY to the Stage 2 judge.
+# Default OFF for privacy (avoids cross-provider transcript leakage unless explicitly opted in).
+include_transcript_tail = false
+max_transcript_entries = 6
+max_chars_per_entry = 600
+max_tail_bytes = 65536
+redact_context_secrets = true
+
+[judge]
+# Stage 2 backend for UNDECIDED (gray-area) commands.
+# Options: "claude_cli" | "agy_cli" | "fail_ask" | "allow_passthrough"
+provider = "claude_cli"
+model = "opus"
+# Effort level passed to providers that support it ("none" | "low" | "medium" | "high").
+effort = "low"
+# Neutral empty directory for isolating Stage 2 CLI judge subprocesses (must be absolute or ~/...).
+neutral_cwd = "~/.config/solward-lockgate/judge-cwd"
+# Inner timeout MUST be strictly less than engine.hook_deadline_seconds.
+timeout_seconds = 14
+# Minimum confidence (0.0..1.0) required to accept an LLM "allow" hypothesis; below this -> force_ask.
+min_allow_confidence = 0.75
+# Optional shadow judge (evaluated offline via `lockgate replay --shadow`, NEVER blocks live hook deadline).
+# Options: "none" | "claude_cli" | "agy_cli" | "fail_ask"
+shadow_provider = "none"
+shadow_model = "gemini-4-hydrogen-low"
+shadow_effort = "low"
+# Plain-English policy notes supplied to the Stage 2 judge alongside fenced untrusted inputs.
+policy_guidance = """
+Auto-approve routine software engineering, builds, tests, git commits, local reads, and archiving/moving files.
+Return "deny" for recursive/bulk deletion (tell the agent to archive to _archive/ instead) or credential/vault exfiltration.
+Return "force_ask" for rewriting git history, force pushes, irreversible external/public side effects, or actions unrelated to the user's stated request.
+When genuinely uncertain, return "force_ask" with a concise plain-English explanation of the risk.
+"""
+
+[receipts]
+# Append-only JSONL receipts of decisions for `lockgate replay`, `lockgate explain`, and `lockgate suggest`.
+# Scope options: "none" | "blocked" | "non_trivial" | "all"
+scope = "non_trivial"
+path = "~/.config/solward-lockgate/receipts.jsonl"
+max_bytes = 10485760
+redact_secrets = true

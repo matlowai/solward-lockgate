@@ -1,0 +1,899 @@
+"""Hardened, purely observational Parable Bash AST parser + Python ast.parse() extractor.
+
+Implements `ParserPort` (`command_line -> ParseFact`). Contains NO policy judgments.
+Covers EVERY node kind emitted by vendored Parable (verified by unit test):
+  - Negation & Time via `.pipeline` (fixes Mythos F1!)
+  - Array literal elements `x=($(rm -rf ...))` (fixes Mythos F2!)
+  - Full bash word unquoting `r''m`, `-del''ete`, `--pr''e` (fixes Mythos F3!)
+  - Hyphenated Parable kinds: `brace-group`, `for-arith`, `arith-cmd`, `cond-expr`,
+    `binary-op`, `unary-op`, `ternary`, `assign`, `pipe-both`, `param-indirect`, `param-len`
+    (fixes Astra P1-1 & Mythos!)
+  - Explicit `ParseCompleteness` (`COMPLETE` | `INCOMPLETE` | `FAILED`) so parser
+    exceptions, budget exhaustion, and unrecognized nodes NEVER reach Stage 2 (fixes Astra P1-2!)
+  - Input AND output redirects + sequential `cd` tracking -> `PathAccessFact` (fixes Astra P0-3 & Mythos F5!)
+  - `bash -o pipefail -c ...`, `bash <<< '...'`, `command -v ...`, `pipeline_id` tracking!
+"""
+
+from __future__ import annotations
+
+import ast as py_ast
+import codecs
+import os
+import re
+from typing import Any
+
+from lockgate.types import (
+    ParseCompleteness,
+    ParseFact,
+    ParseUncertainty,
+    ParsedCommand,
+    PathAccessFact,
+    PythonScriptFact,
+)
+from lockgate.vendor.parable import ParseError, parse as parable_parse
+
+_ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+_FD_DUP_TARGET_RE = re.compile(r"^&(\d+|-)$")
+_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"})
+_SHELL_OPT_WITH_ARG = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+_PYTHON_RE = re.compile(r"^python(\d+(\.\d+)?)?$")
+_DYNAMIC_EXPANSION_RE = re.compile(r"\$\(|`|\$\(\(")
+_GLOB_CHARS_RE = re.compile(r"[*?\[\]]")
+
+_SIMPLE_WRAPPERS = frozenset(
+    {
+        "sudo",
+        "time",
+        "timeout",
+        "nice",
+        "nohup",
+        "command",
+        "builtin",
+        "exec",
+        "strace",
+        "ltrace",
+        "systemd-run",
+        "setsid",
+        "stdbuf",
+        "ionice",
+        "chrt",
+        "taskset",
+        "watch",
+    }
+)
+_WRAPPER_FLAGS_WITH_ARG: dict[str, set[str]] = {
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--chdir"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"},
+    "nice": {"-n", "--adjustment"},
+    "strace": {"-o", "-e", "-p", "-s", "-S", "-u", "-P", "-E"},
+    "ltrace": {"-o", "-e", "-p", "-s", "-S", "-u"},
+    "systemd-run": {"-p", "--property", "-u", "--unit", "--description", "--slice", "--working-directory", "-E", "--setenv"},
+    "stdbuf": {"-i", "-o", "-e"},
+    "ionice": {"-c", "-n"},
+    "taskset": {"-c"},
+    "watch": {"-n", "--interval"},
+}
+
+
+def unquote_bash_word(raw: str) -> str:
+    """Properly unquote bash words including embedded quotes like `r''m`, `-del''ete`, `$'-rf'`."""
+    if not raw:
+        return raw
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        # ANSI-C quoting $'...'
+        if ch == "$" and i + 1 < n and raw[i + 1] == "'":
+            j = i + 2
+            buf: list[str] = []
+            while j < n:
+                if raw[j] == "\\" and j + 1 < n:
+                    buf.append(raw[j : j + 2])
+                    j += 2
+                    continue
+                if raw[j] == "'":
+                    break
+                buf.append(raw[j])
+                j += 1
+            inner = "".join(buf)
+            try:
+                out.append(codecs.decode(inner, "unicode_escape"))
+            except Exception:
+                out.append(inner)
+            i = j + 1 if j < n else n
+            continue
+        # Single-quoted segment '...'
+        if ch == "'":
+            j = raw.find("'", i + 1)
+            if j == -1:
+                out.append(raw[i + 1 :])
+                break
+            out.append(raw[i + 1 : j])
+            i = j + 1
+            continue
+        # Double-quoted segment "..."
+        if ch == '"':
+            j = i + 1
+            while j < n and raw[j] != '"':
+                if raw[j] == "\\" and j + 1 < n and raw[j + 1] in {'"', "\\", "$", "`", "\n"}:
+                    out.append(raw[j + 1])
+                    j += 2
+                    continue
+                out.append(raw[j])
+                j += 1
+            i = j + 1 if j < n else n
+            continue
+        # Unquoted backslash escape
+        if ch == "\\" and i + 1 < n:
+            out.append(raw[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _normalize_executable(raw_token: str) -> tuple[str, str]:
+    """Return (basename_executable, unquoted_raw_executable) preserving path prefix."""
+    unquoted = unquote_bash_word(raw_token)
+    if "/" in unquoted:
+        base = os.path.basename(unquoted)
+        return (base or unquoted), unquoted
+    return unquoted, unquoted
+
+
+def _is_fd_dup(op: str, target: str) -> bool:
+    clean = unquote_bash_word(target).strip()
+    if _FD_DUP_TARGET_RE.match(clean):
+        return True
+    if op.endswith((">&", "<&")) and (clean.isdigit() or clean == "-"):
+        return True
+    return False
+
+
+def _inspect_python_source(source: str) -> PythonScriptFact:
+    """Pure observational Python AST extraction (NO policy labels)."""
+    try:
+        tree = py_ast.parse(source)
+    except SyntaxError as exc:
+        return PythonScriptFact(source=source, parse_error=str(exc))
+
+    imported_modules: dict[str, str] = {}
+    imported_symbols: dict[str, str] = {}
+    name_aliases: dict[str, str] = {}
+    observed_calls: list[str] = []
+    observed_names: list[str] = []
+    observed_attrs: list[str] = []
+    observed_subscripts: list[str] = []
+    open_write = False
+
+    for node in py_ast.walk(tree):
+        if isinstance(node, py_ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                imported_modules[local] = alias.name
+        elif isinstance(node, py_ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                local = alias.asname or alias.name
+                imported_symbols[local] = f"{mod}.{alias.name}"
+        elif isinstance(node, py_ast.Assign):
+            if isinstance(node.value, py_ast.Name):
+                for tgt in node.targets:
+                    if isinstance(tgt, py_ast.Name):
+                        name_aliases[tgt.id] = node.value.id
+        elif isinstance(node, py_ast.Name):
+            observed_names.append(node.id)
+        elif isinstance(node, py_ast.Attribute):
+            observed_attrs.append(node.attr)
+        elif isinstance(node, py_ast.Subscript):
+            if isinstance(node.slice, py_ast.Constant) and isinstance(node.slice.value, str):
+                observed_subscripts.append(node.slice.value)
+
+    for node in py_ast.walk(tree):
+        if not isinstance(node, py_ast.Call):
+            continue
+        func = node.func
+        resolved = ""
+        if isinstance(func, py_ast.Name):
+            target = name_aliases.get(func.id, func.id)
+            resolved = imported_symbols.get(target, target)
+        elif isinstance(func, py_ast.Attribute) and isinstance(func.value, py_ast.Name):
+            base = imported_modules.get(func.value.id, func.value.id)
+            resolved = f"{base}.{func.attr}"
+        elif isinstance(func, py_ast.Attribute):
+            resolved = f"*.{func.attr}"
+        if resolved:
+            observed_calls.append(resolved)
+            if resolved == "open":
+                mode_arg = ""
+                if len(node.args) >= 2 and isinstance(node.args[1], py_ast.Constant) and isinstance(node.args[1].value, str):
+                    mode_arg = node.args[1].value
+                for kw in node.keywords:
+                    if kw.arg == "mode" and isinstance(kw.value, py_ast.Constant) and isinstance(kw.value.value, str):
+                        mode_arg = kw.value.value
+                if any(ch in mode_arg for ch in ("w", "a", "x", "+")):
+                    open_write = True
+
+    return PythonScriptFact(
+        source=source,
+        observed_calls=tuple(dict.fromkeys(observed_calls)),
+        observed_names=tuple(dict.fromkeys(observed_names)),
+        observed_attrs=tuple(dict.fromkeys(observed_attrs)),
+        observed_subscripts=tuple(dict.fromkeys(observed_subscripts)),
+        open_write_mode=open_write,
+    )
+
+
+def _as_nodes(val: Any) -> tuple[Any, ...]:
+    if val is None:
+        return ()
+    if isinstance(val, (list, tuple)):
+        return tuple(val)
+    return (val,)
+
+
+# Complete set of Parable node kinds intentionally handled by walk_node / walk_word_parts.
+HANDLED_PARABLE_KINDS = frozenset(
+    {
+        "ansi-c",
+        "arith",
+        "arith-cmd",
+        "arith-concat",
+        "arith-deprecated",
+        "array",
+        "assign",
+        "binary-op",
+        "binary-test",
+        "brace-group",
+        "case",
+        "cmdsub",
+        "comma",
+        "command",
+        "comment",
+        "cond-and",
+        "cond-expr",
+        "cond-not",
+        "cond-or",
+        "cond-paren",
+        "coproc",
+        "empty",
+        "escape",
+        "for",
+        "for-arith",
+        "function",
+        "heredoc",
+        "if",
+        "list",
+        "locale",
+        "negation",
+        "number",
+        "operator",
+        "param",
+        "param-indirect",
+        "param-len",
+        "pattern",
+        "pipe-both",
+        "pipeline",
+        "post-decr",
+        "post-incr",
+        "pre-decr",
+        "pre-incr",
+        "procsub",
+        "redirect",
+        "select",
+        "subscript",
+        "subshell",
+        "ternary",
+        "time",
+        "unary-op",
+        "unary-test",
+        "until",
+        "var",
+        "while",
+        "word",
+    }
+)
+
+
+class ParableParserAdapter:
+    """Hardened ParserPort implementation backed by vendored MIT Parable."""
+
+    def __init__(
+        self,
+        *,
+        max_recursion_depth: int,
+        max_command_bytes: int,
+        max_ast_nodes: int,
+    ) -> None:
+        self._max_depth = max_recursion_depth
+        self._max_bytes = max_command_bytes
+        self._max_nodes = max_ast_nodes
+
+    def parse_command(self, command_line: str, initial_cwd: str = "") -> ParseFact:
+        if len(command_line.encode("utf-8", errors="replace")) > self._max_bytes:
+            return ParseFact(
+                raw_command=command_line,
+                completeness=ParseCompleteness.INCOMPLETE,
+                uncertainties=(
+                    ParseUncertainty(
+                        "command_too_large",
+                        f"Command exceeds max_command_bytes ({self._max_bytes})",
+                        fatal=True,
+                    ),
+                ),
+            )
+
+        commands: list[ParsedCommand] = []
+        py_scripts: list[PythonScriptFact] = []
+        path_accesses: list[PathAccessFact] = []
+        uncertainties: list[ParseUncertainty] = []
+        output_redirects: list[tuple[str, str]] = []
+        input_redirects: list[tuple[str, str]] = []
+        env_assignments_all: list[tuple[str, str]] = []
+        node_counter = [0]
+        pipeline_counter = [0]
+        cwd_state = [initial_cwd]
+
+        def mark_fatal(kind: str, detail: str) -> None:
+            uncertainties.append(ParseUncertainty(kind, detail, fatal=True))
+
+        def parse_and_walk(src: str, depth: int, origin: str, pipe_id: int = -1) -> None:
+            if depth > self._max_depth:
+                mark_fatal("max_recursion_depth", f"Exceeded depth {self._max_depth} at {origin}")
+                return
+            stripped = src.strip()
+            if not stripped:
+                return
+            try:
+                nodes = parable_parse(stripped)
+            except ParseError as exc:
+                mark_fatal("parse_error", f"{origin}: {exc}")
+                return
+            except Exception as exc:
+                mark_fatal("parser_exception", f"{origin}: {exc}")
+                return
+            for node in nodes:
+                walk_node(node, depth, origin, pipe_id)
+
+        def _extract_embedded_cmdsubs(text: str, depth: int, origin: str) -> None:
+            """Extract and scan embedded `$(...)` snippets safely (handles multiple per string)."""
+            idx = 0
+            n = len(text)
+            while idx < n:
+                start = text.find("$(", idx)
+                if start == -1:
+                    break
+                # Parse via Parable by wrapping `echo <slice>` so nested quoting/parens parse faithfully.
+                snippet = text[start:]
+                try:
+                    sub_nodes = parable_parse(f"echo {snippet}")
+                    for sn in sub_nodes:
+                        walk_node(sn, depth, origin)
+                    return
+                except Exception:
+                    # Fall back to scanning remainder up to closing paren and mark uncertain
+                    end = text.find(")", start + 2)
+                    inner = text[start + 2 : end] if end != -1 else text[start + 2 :]
+                    if inner.strip():
+                        parse_and_walk(inner, depth, origin)
+                    idx = (end + 1) if end != -1 else n
+
+        def walk_arith_expr(expr: Any, depth: int, origin: str) -> None:
+            if expr is None:
+                return
+            if isinstance(expr, str):
+                if _DYNAMIC_EXPANSION_RE.search(expr):
+                    uncertainties.append(ParseUncertainty("dynamic_arith", expr[:80]))
+                    _extract_embedded_cmdsubs(expr, depth + 1, origin)
+                return
+            for item in _as_nodes(expr):
+                if isinstance(item, str):
+                    if _DYNAMIC_EXPANSION_RE.search(item):
+                        uncertainties.append(ParseUncertainty("dynamic_arith", item[:80]))
+                        _extract_embedded_cmdsubs(item, depth + 1, origin)
+                    continue
+                node_counter[0] += 1
+                if node_counter[0] > self._max_nodes:
+                    mark_fatal("max_ast_nodes", f"AST exceeded {self._max_nodes} nodes")
+                    return
+                ikind = getattr(item, "kind", "")
+                if ikind in {"cmdsub", "procsub"}:
+                    for sub in _as_nodes(getattr(item, "command", None)):
+                        walk_node(sub, depth + 1, origin)
+                elif ikind in {"number", "var", "empty"}:
+                    continue
+                elif ikind in {"binary-op", "comma"}:
+                    walk_arith_expr(getattr(item, "left", None), depth, origin)
+                    walk_arith_expr(getattr(item, "right", None), depth, origin)
+                    for sub in _as_nodes(getattr(item, "expressions", None)):
+                        walk_arith_expr(sub, depth, origin)
+                elif ikind == "assign":
+                    walk_arith_expr(getattr(item, "target", None), depth, origin)
+                    walk_arith_expr(getattr(item, "value", None), depth, origin)
+                elif ikind in {"unary-op", "pre-incr", "post-incr", "pre-decr", "post-decr"}:
+                    walk_arith_expr(getattr(item, "operand", None), depth, origin)
+                elif ikind == "ternary":
+                    walk_arith_expr(getattr(item, "condition", None), depth, origin)
+                    walk_arith_expr(getattr(item, "if_true", None), depth, origin)
+                    walk_arith_expr(getattr(item, "if_false", None), depth, origin)
+                elif ikind == "subscript":
+                    walk_arith_expr(getattr(item, "array", None), depth, origin)
+                    walk_arith_expr(getattr(item, "index", None), depth, origin)
+                elif ikind == "arith-concat":
+                    for p in _as_nodes(getattr(item, "parts", None)):
+                        walk_arith_expr(p, depth, origin)
+                elif ikind in {"param", "param-indirect", "param-len"}:
+                    walk_word_parts(item, depth)
+                elif ikind == "word":
+                    walk_word_parts(item, depth)
+                else:
+                    mark_fatal("unrecognized_arith_node", f"Unrecognized arith node: {ikind!r}")
+
+        def walk_word_parts(word: Any, depth: int) -> None:
+            wkind = getattr(word, "kind", "")
+            # Allow passing param/part directly
+            parts = _as_nodes(getattr(word, "parts", None)) if wkind == "word" or hasattr(word, "parts") else (word,)
+            for part in parts:
+                pkind = getattr(part, "kind", "")
+                if pkind == "cmdsub":
+                    for sub in _as_nodes(getattr(part, "command", None)):
+                        walk_node(sub, depth + 1, "cmdsub")
+                elif pkind == "procsub":
+                    for sub in _as_nodes(getattr(part, "command", None)):
+                        walk_node(sub, depth + 1, "procsub")
+                elif pkind in {"arith", "arith-deprecated"}:
+                    walk_arith_expr(getattr(part, "expression", None), depth, "arith")
+                elif pkind == "array":
+                    # FIX Mythos F2: walk Array.elements!
+                    for elem in _as_nodes(getattr(part, "elements", None)):
+                        walk_word_parts(elem, depth)
+                elif pkind in {"param", "param-indirect", "param-len"}:
+                    # FIX Dippy #3 + Mythos param-indirect / param-len!
+                    for label in ("param", "arg", "pattern", "replacement", "offset", "length"):
+                        val = getattr(part, label, None)
+                        if not val:
+                            continue
+                        if isinstance(val, str):
+                            if _DYNAMIC_EXPANSION_RE.search(val):
+                                uncertainties.append(
+                                    ParseUncertainty("dynamic_param_expansion", f"{pkind}.{label}: {val[:80]}")
+                                )
+                                _extract_embedded_cmdsubs(val, depth + 1, "param")
+                        else:
+                            for sub in _as_nodes(val):
+                                walk_word_parts(sub, depth)
+                elif pkind in {"ansi-c", "escape", "locale", "empty", "number", "var"}:
+                    continue
+                elif pkind == "word" or hasattr(part, "parts"):
+                    walk_word_parts(part, depth)
+                else:
+                    mark_fatal("unrecognized_word_part", f"Unrecognized word part kind: {pkind!r}")
+
+        def walk_redirects(redirects: Any, depth: int, target_exe: str = "", pipe_id: int = -1) -> None:
+            for redir in _as_nodes(redirects):
+                rkind = getattr(redir, "kind", "")
+                if rkind == "redirect":
+                    op = getattr(redir, "op", "") or ""
+                    target_word = getattr(redir, "target", None)
+                    target_val = getattr(target_word, "value", "") if target_word is not None else ""
+                    if target_word is not None:
+                        walk_word_parts(target_word, depth)
+                    unquoted_target = unquote_bash_word(target_val)
+                    # Here-string `<<<` into a shell or python interpreter! (Fixes Mythos `bash <<< 'rm -rf'`)
+                    if op == "<<<":
+                        if target_exe in _SHELL_NAMES:
+                            parse_and_walk(unquoted_target, depth + 1, "herestring", pipe_id)
+                        elif _PYTHON_RE.match(target_exe):
+                            pf = _inspect_python_source(unquoted_target)
+                            py_scripts.append(pf)
+                            if pf.parse_error:
+                                mark_fatal("python_syntax_error", pf.parse_error)
+                        continue
+                    if _is_fd_dup(op, target_val):
+                        continue
+                    is_dyn = "$" in target_val or "`" in target_val or bool(_GLOB_CHARS_RE.search(unquoted_target))
+                    if ">" in op:
+                        output_redirects.append((op, unquoted_target))
+                        path_accesses.append(
+                            PathAccessFact(unquoted_target, "redirect_out", cwd_state[0], target_exe, dynamic=is_dyn)
+                        )
+                    if "<" in op:
+                        input_redirects.append((op, unquoted_target))
+                        path_accesses.append(
+                            PathAccessFact(unquoted_target, "redirect_in", cwd_state[0], target_exe, dynamic=is_dyn)
+                        )
+                elif rkind == "heredoc":
+                    quoted = bool(getattr(redir, "quoted", False))
+                    content = getattr(redir, "content", "") or ""
+                    if not quoted and _DYNAMIC_EXPANSION_RE.search(content):
+                        uncertainties.append(
+                            ParseUncertainty("unquoted_heredoc_expansion", "Unquoted heredoc contains shell expansion")
+                        )
+                        _extract_embedded_cmdsubs(content, depth + 1, "heredoc")
+                    if target_exe in _SHELL_NAMES:
+                        parse_and_walk(content, depth + 1, "heredoc", pipe_id)
+                    elif _PYTHON_RE.match(target_exe):
+                        pf = _inspect_python_source(content)
+                        py_scripts.append(pf)
+                        if pf.parse_error:
+                            mark_fatal("python_syntax_error", pf.parse_error)
+
+        def handle_simple_command(node: Any, depth: int, origin: str, pipe_id: int) -> None:
+            words = _as_nodes(getattr(node, "words", None))
+            raw_values: list[str] = []
+            for w in words:
+                walk_word_parts(w, depth)
+                raw_values.append(getattr(w, "value", str(w)))
+
+            env_pairs: list[tuple[str, str]] = []
+            idx = 0
+            while idx < len(raw_values):
+                m = _ENV_ASSIGN_RE.match(raw_values[idx])
+                if m and not raw_values[idx].startswith(("'", '"')):
+                    k, v = m.group(1), unquote_bash_word(m.group(2))
+                    env_pairs.append((k, v))
+                    env_assignments_all.append((k, v))
+                    idx += 1
+                else:
+                    break
+
+            cmd_raw = raw_values[idx:]
+            if not cmd_raw:
+                walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
+                return
+
+            decoded_tokens = tuple(unquote_bash_word(t) for t in cmd_raw)
+            exe, raw_exe = _normalize_executable(cmd_raw[0])
+            if "$" in cmd_raw[0] or "`" in cmd_raw[0]:
+                uncertainties.append(ParseUncertainty("dynamic_executable", f"Dynamic executable: {cmd_raw[0]}"))
+
+            # Record path accesses for non-flag args (and key=val args) with current effective_cwd
+            for raw_t, dec_t in zip(cmd_raw[1:], decoded_tokens[1:]):
+                is_single_quoted = len(raw_t) >= 2 and raw_t[0] == "'" and raw_t[-1] == "'" and "'" not in raw_t[1:-1]
+                is_dyn = (not is_single_quoted) and ("$" in raw_t or "`" in raw_t or bool(_GLOB_CHARS_RE.search(dec_t)))
+                path_accesses.append(
+                    PathAccessFact(dec_t, "arg", cwd_state[0], exe, dynamic=is_dyn)
+                )
+
+            redir_pairs: list[tuple[str, str]] = []
+            for r in _as_nodes(getattr(node, "redirects", None)):
+                if getattr(r, "kind", "") == "redirect":
+                    tw = getattr(r, "target", None)
+                    redir_pairs.append((getattr(r, "op", ""), getattr(tw, "value", "") if tw else ""))
+
+            walk_redirects(getattr(node, "redirects", None), depth, target_exe=exe, pipe_id=pipe_id)
+
+            parsed_cmd = ParsedCommand(
+                executable=exe,
+                raw_executable=raw_exe,
+                tokens=decoded_tokens,
+                raw_words=tuple(cmd_raw),
+                env_assignments=tuple(env_pairs),
+                redirects=tuple(redir_pairs),
+                depth=depth,
+                origin=origin,
+                pipeline_id=pipe_id,
+                effective_cwd=cwd_state[0],
+            )
+            commands.append(parsed_cmd)
+
+            # Track sequential `cd <target>` for subsequent commands in the same list!
+            if exe == "cd" and depth == 0 and pipe_id == -1:
+                cd_args = [t for t in decoded_tokens[1:] if not t.startswith("-")]
+                if not cd_args:
+                    cwd_state[0] = os.path.expanduser("~")
+                elif "$" not in cmd_raw[-1] and "`" not in cmd_raw[-1]:
+                    tgt = os.path.expanduser(cd_args[0])
+                    if os.path.isabs(tgt):
+                        cwd_state[0] = os.path.normpath(tgt)
+                    elif cwd_state[0]:
+                        cwd_state[0] = os.path.normpath(os.path.join(cwd_state[0], tgt))
+                    else:
+                        cwd_state[0] = os.path.normpath(tgt)
+                else:
+                    uncertainties.append(ParseUncertainty("dynamic_cd", f"Dynamic cd target: {cd_args[0]}"))
+
+            # If a wrapper like `sudo bash <<EOF` has a heredoc attached to the outer command, pass heredocs along!
+            outer_heredocs = [r for r in _as_nodes(getattr(node, "redirects", None)) if getattr(r, "kind", "") == "heredoc"]
+            _recurse_into_nested(parsed_cmd, depth, pipe_id, outer_heredocs)
+
+        def _recurse_into_nested(cmd: ParsedCommand, depth: int, pipe_id: int, inherited_heredocs: list[Any]) -> None:
+            exe = cmd.executable
+            toks = cmd.tokens
+
+            if exe == "eval":
+                uncertainties.append(ParseUncertainty("eval", "Shell eval cannot be statically greenlit"))
+                if len(toks) > 1:
+                    parse_and_walk(" ".join(toks[1:]), depth + 1, "eval", pipe_id)
+                return
+
+            if exe in _SHELL_NAMES:
+                # If inherited heredocs exist (e.g. `sudo bash <<EOF`), scan them as shell!
+                for hd in inherited_heredocs:
+                    parse_and_walk(getattr(hd, "content", "") or "", depth + 1, "heredoc", pipe_id)
+                i = 1
+                while i < len(toks):
+                    t = toks[i]
+                    if t == "--":
+                        i += 1
+                        break
+                    if t in _SHELL_OPT_WITH_ARG:
+                        if t in {"--rcfile", "--init-file"}:
+                            uncertainties.append(ParseUncertainty("shell_rcfile", f"{exe} {t} loads external script"))
+                        i += 2
+                        continue
+                    if t in {"-c", "-C"} or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
+                        if i + 1 < len(toks):
+                            parse_and_walk(toks[i + 1], depth + 1, "nested_shell", pipe_id)
+                        else:
+                            uncertainties.append(ParseUncertainty("nested_shell", f"{exe} {t} missing script"))
+                        return
+                    if t.startswith(("-", "+")):
+                        i += 1
+                        continue
+                    uncertainties.append(ParseUncertainty("external_script", f"{exe} executes script file {t}"))
+                    return
+                return
+
+            if exe == "env":
+                i = 1
+                while i < len(toks):
+                    t = toks[i]
+                    if t in {"-S", "--split-string"}:
+                        if i + 1 < len(toks):
+                            parse_and_walk(toks[i + 1], depth + 1, "env_split", pipe_id)
+                        else:
+                            uncertainties.append(ParseUncertainty("env_split", "env -S without argument"))
+                        return
+                    if t.startswith("--split-string="):
+                        parse_and_walk(t.split("=", 1)[1], depth + 1, "env_split", pipe_id)
+                        return
+                    if t in {"-u", "--unset", "-C", "--chdir"}:
+                        i += 2
+                        continue
+                    if t.startswith("-"):
+                        i += 1
+                        continue
+                    m = _ENV_ASSIGN_RE.match(t)
+                    if m:
+                        env_assignments_all.append((m.group(1), m.group(2)))
+                        i += 1
+                        continue
+                    if i < len(cmd.raw_words):
+                        parse_and_walk(" ".join(cmd.raw_words[i:]), depth + 1, "env_wrapper", pipe_id)
+                    return
+                return
+
+            if exe in _SIMPLE_WRAPPERS:
+                # FIX Astra false-positive: `command -v foo` / `command -V foo` is a pure PATH lookup, NOT execution!
+                if exe == "command" and any(t in {"-v", "-V"} for t in toks[1:]):
+                    return
+                flags_with_arg = _WRAPPER_FLAGS_WITH_ARG.get(exe, set())
+                i = 1
+                while i < len(toks):
+                    t = toks[i]
+                    if t == "--":
+                        i += 1
+                        break
+                    if t in flags_with_arg:
+                        if exe in {"strace", "ltrace"} and t == "-o" and i + 1 < len(toks):
+                            output_redirects.append((f"{exe}-o", toks[i + 1]))
+                            path_accesses.append(PathAccessFact(toks[i + 1], "redirect_out", cwd_state[0], exe))
+                        i += 2
+                        continue
+                    if exe in {"strace", "ltrace"} and t.startswith("-o") and len(t) > 2:
+                        output_redirects.append((f"{exe}-o", t[2:]))
+                        path_accesses.append(PathAccessFact(t[2:], "redirect_out", cwd_state[0], exe))
+                        i += 1
+                        continue
+                    if t.startswith("-"):
+                        i += 1
+                        continue
+                    if exe in {"timeout", "chrt"} or (exe == "taskset" and "-c" not in toks[:i]):
+                        i += 1
+                        break
+                    break
+                if i < len(cmd.raw_words):
+                    inner_exe, _ = _normalize_executable(cmd.raw_words[i])
+                    if inherited_heredocs and inner_exe in _SHELL_NAMES:
+                        for hd in inherited_heredocs:
+                            parse_and_walk(getattr(hd, "content", "") or "", depth + 1, "heredoc", pipe_id)
+                    elif inherited_heredocs and _PYTHON_RE.match(inner_exe):
+                        for hd in inherited_heredocs:
+                            pf = _inspect_python_source(getattr(hd, "content", "") or "")
+                            py_scripts.append(pf)
+                            if pf.parse_error:
+                                mark_fatal("python_syntax_error", pf.parse_error)
+                    parse_and_walk(" ".join(cmd.raw_words[i:]), depth + 1, f"wrapper:{exe}", pipe_id)
+                return
+
+            if exe == "xargs":
+                uncertainties.append(ParseUncertainty("xargs_dynamic_args", "xargs constructs arguments from stdin"))
+                xargs_flags_with_arg = {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--replace", "--delimiter"}
+                i = 1
+                while i < len(toks):
+                    t = toks[i]
+                    if t == "--":
+                        i += 1
+                        break
+                    if t in xargs_flags_with_arg:
+                        i += 2
+                        continue
+                    if t.startswith("-"):
+                        i += 1
+                        continue
+                    break
+                if i < len(cmd.raw_words):
+                    parse_and_walk(" ".join(cmd.raw_words[i:]), depth + 1, "xargs", pipe_id)
+                return
+
+            if _PYTHON_RE.match(exe):
+                i = 1
+                while i < len(toks):
+                    t = toks[i]
+                    if t == "-c" and i + 1 < len(toks):
+                        pf = _inspect_python_source(toks[i + 1])
+                        py_scripts.append(pf)
+                        if pf.parse_error:
+                            mark_fatal("python_syntax_error", pf.parse_error)
+                        return
+                    if t.startswith("-c") and len(t) > 2:
+                        pf = _inspect_python_source(t[2:])
+                        py_scripts.append(pf)
+                        if pf.parse_error:
+                            mark_fatal("python_syntax_error", pf.parse_error)
+                        return
+                    if t in {"-m", "-W", "-X"}:
+                        i += 2
+                        continue
+                    if t.startswith("-"):
+                        i += 1
+                        continue
+                    uncertainties.append(ParseUncertainty("python_script_file", f"Executes Python script {t}"))
+                    return
+                return
+
+        def walk_cond_expr(node: Any, depth: int) -> None:
+            if node is None:
+                return
+            node_counter[0] += 1
+            if node_counter[0] > self._max_nodes:
+                mark_fatal("max_ast_nodes", f"AST exceeded {self._max_nodes} nodes")
+                return
+            ckind = getattr(node, "kind", "")
+            if ckind == "binary-test":
+                for f in ("left", "right"):
+                    w = getattr(node, f, None)
+                    if w is not None:
+                        walk_word_parts(w, depth)
+            elif ckind == "unary-test":
+                w = getattr(node, "operand", None)
+                if w is not None:
+                    walk_word_parts(w, depth)
+            elif ckind in {"cond-and", "cond-or"}:
+                walk_cond_expr(getattr(node, "left", None), depth)
+                walk_cond_expr(getattr(node, "right", None), depth)
+            elif ckind in {"cond-not", "cond-paren"}:
+                walk_cond_expr(getattr(node, "operand", None) or getattr(node, "inner", None) or getattr(node, "expr", None), depth)
+            elif ckind == "word":
+                walk_word_parts(node, depth)
+            else:
+                mark_fatal("unrecognized_cond_node", f"Unrecognized cond node: {ckind!r}")
+
+        def walk_node(node: Any, depth: int, origin: str, pipe_id: int = -1) -> None:
+            node_counter[0] += 1
+            if node_counter[0] > self._max_nodes:
+                mark_fatal("max_ast_nodes", f"AST exceeded {self._max_nodes} nodes")
+                return
+            kind = getattr(node, "kind", "")
+            if kind == "command":
+                handle_simple_command(node, depth, origin, pipe_id)
+            elif kind == "list":
+                for part in _as_nodes(getattr(node, "parts", None)):
+                    if getattr(part, "kind", "") != "operator":
+                        walk_node(part, depth, "list", pipe_id)
+            elif kind == "pipeline":
+                pipeline_counter[0] += 1
+                cur_pipe = pipeline_counter[0]
+                for c in _as_nodes(getattr(node, "commands", None)):
+                    if getattr(c, "kind", "") == "pipe-both":
+                        continue
+                    walk_node(c, depth, "pipeline", cur_pipe)
+            elif kind in {"subshell", "brace-group"}:
+                saved_cwd = cwd_state[0]
+                for body in _as_nodes(getattr(node, "body", None) or getattr(node, "commands", None)):
+                    walk_node(body, depth + 1, kind, pipe_id)
+                walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
+                if kind == "subshell":
+                    cwd_state[0] = saved_cwd
+            elif kind == "if":
+                for field_name in ("condition", "then_body", "else_body"):
+                    for sub in _as_nodes(getattr(node, field_name, None)):
+                        walk_node(sub, depth + 1, "if", pipe_id)
+                for branch in _as_nodes(getattr(node, "branches", None)):
+                    for field_name in ("condition", "body"):
+                        for sub in _as_nodes(getattr(branch, field_name, None)):
+                            walk_node(sub, depth + 1, "if", pipe_id)
+                walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
+            elif kind in {"for", "while", "until", "select"}:
+                for w in _as_nodes(getattr(node, "words", None)):
+                    walk_word_parts(w, depth)
+                for field_name in ("condition", "body"):
+                    for sub in _as_nodes(getattr(node, field_name, None)):
+                        walk_node(sub, depth + 1, kind, pipe_id)
+                walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
+            elif kind == "for-arith":
+                # FIX Astra P1-1: Parable emits `for-arith` with `.init`, `.cond`, `.incr`!
+                for field_name in ("init", "cond", "incr", "step"):
+                    val = getattr(node, field_name, None)
+                    if isinstance(val, str) and _DYNAMIC_EXPANSION_RE.search(val):
+                        uncertainties.append(ParseUncertainty("dynamic_for_arith", val[:80]))
+                        _extract_embedded_cmdsubs(val, depth + 1, "for-arith")
+                for sub in _as_nodes(getattr(node, "body", None)):
+                    walk_node(sub, depth + 1, "for-arith", pipe_id)
+                walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
+            elif kind == "case":
+                w = getattr(node, "word", None)
+                if w is not None:
+                    walk_word_parts(w, depth)
+                for pat in _as_nodes(getattr(node, "patterns", None)):
+                    pat_str = getattr(pat, "pattern", None)
+                    if isinstance(pat_str, str) and _DYNAMIC_EXPANSION_RE.search(pat_str):
+                        uncertainties.append(ParseUncertainty("dynamic_case_pattern", pat_str[:80]))
+                        _extract_embedded_cmdsubs(pat_str, depth + 1, "case")
+                    elif not isinstance(pat_str, str) and pat_str:
+                        for pw in _as_nodes(pat_str):
+                            walk_word_parts(pw, depth)
+                    for sub in _as_nodes(getattr(pat, "body", None)):
+                        walk_node(sub, depth + 1, "case", pipe_id)
+                walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
+            elif kind in {"negation", "time"}:
+                # FIX Mythos F1: Negation & Time store `.pipeline`, NOT `.command`!
+                for sub in _as_nodes(getattr(node, "pipeline", None) or getattr(node, "command", None)):
+                    walk_node(sub, depth, kind, pipe_id)
+            elif kind == "coproc":
+                for sub in _as_nodes(getattr(node, "command", None) or getattr(node, "body", None)):
+                    walk_node(sub, depth + 1, "coproc", pipe_id)
+            elif kind == "function":
+                uncertainties.append(ParseUncertainty("function_def", "Function definition in command"))
+                for sub in _as_nodes(getattr(node, "body", None)):
+                    walk_node(sub, depth + 1, "function", pipe_id)
+            elif kind == "arith-cmd":
+                # FIX Astra P1-1: Parable emits `arith-cmd`!
+                walk_arith_expr(getattr(node, "expression", None), depth, "arith-cmd")
+                walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
+            elif kind == "cond-expr":
+                # FIX Astra P1-1: Parable emits `cond-expr`!
+                walk_cond_expr(getattr(node, "body", None), depth)
+                walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
+            elif kind in {"operator", "comment", "empty", "pipe-both"}:
+                return
+            else:
+                mark_fatal("unrecognized_ast_node", f"Unrecognized node kind: {kind!r}")
+
+        parse_and_walk(command_line, depth=0, origin="top", pipe_id=-1)
+
+        has_fatal = any(u.fatal for u in uncertainties)
+        parse_err = next((u.detail for u in uncertainties if u.kind == "parse_error"), None)
+        if parse_err:
+            completeness = ParseCompleteness.FAILED
+        elif has_fatal:
+            completeness = ParseCompleteness.INCOMPLETE
+        else:
+            completeness = ParseCompleteness.COMPLETE
+
+        return ParseFact(
+            raw_command=command_line,
+            completeness=completeness,
+            commands=tuple(commands),
+            python_scripts=tuple(py_scripts),
+            path_accesses=tuple(path_accesses),
+            uncertainties=tuple(uncertainties),
+            output_redirects=tuple(output_redirects),
+            input_redirects=tuple(input_redirects),
+            env_assignments=tuple(env_assignments_all),
+            parse_error=parse_err,
+        )

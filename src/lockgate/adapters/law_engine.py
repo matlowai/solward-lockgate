@@ -1,0 +1,1379 @@
+"""Deterministic LawPort: collects ALL violations (redlist FIRST), then tight greenlist, else UNDECIDED.
+
+Hardened against all Astra + Mythos P0/P1 findings:
+  - ParseCompleteness != COMPLETE -> non-overridable fail-closed BEFORE Stage 2
+  - Collects EVERY violation across EVERY command, redirect, path access, and Python AST
+  - All delete denials, sensitive paths, dangerous env vars, and parse failures are non_overridable=True
+  - Resolves symlinks on both existing paths AND nearest existing parent directory (new files)
+  - Rejects custom executable paths (`./ls`, `/tmp/x/pytest`) from greenlist
+  - Checks input redirects (`< .env`), post-`cd` effective_cwd, dynamic/glob sensitive paths
+  - Catches `git rm -r`, `rsync --delete`, `git reset --soft HEAD~1`, `git clean -fdx -e -n`,
+    `git push -fu` / `--force-w*` / post-`--` refspecs, `git switch --force-create`, `git checkout .`,
+    `git tag -f/-d`, `git update-ref`, `rm --rec`, bulk/glob `rm`, `curl | sudo bash`!
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections import defaultdict
+from typing import Callable
+
+from lockgate.config import PolicyConfig
+from lockgate.types import (
+    ActionKind,
+    LawOutcome,
+    LawVerdict,
+    LawViolation,
+    ParseCompleteness,
+    ParseFact,
+    ParsedCommand,
+    PathAccessFact,
+    PythonScriptFact,
+    ToolAction,
+)
+
+_DESTRUCTIVE_PY_CALLS = frozenset(
+    {
+        "shutil.rmtree",
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.removedirs",
+        "pathlib.Path.unlink",
+        "pathlib.Path.rmdir",
+        "*.rmtree",
+        "*.unlink",
+        "*.rmdir",
+    }
+)
+_DESTRUCTIVE_PY_ATTRS = frozenset({"rmtree", "unlink", "rmdir"})
+_DESTRUCTIVE_PY_SUBSCRIPTS = frozenset({"rmtree", "unlink", "rmdir", "remove"})
+
+_OPAQUE_PY_CALLS = frozenset(
+    {
+        "exec",
+        "eval",
+        "__import__",
+        "compile",
+        "getattr",
+        "setattr",
+        "delattr",
+        "os.system",
+        "os.popen",
+        "os.execl",
+        "os.execle",
+        "os.execlp",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.spawnl",
+        "os.spawnv",
+        "subprocess.run",
+        "subprocess.Popen",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "operator.attrgetter",
+    }
+)
+_OPAQUE_PY_NAMES = frozenset(
+    {"exec", "eval", "__import__", "compile", "getattr", "setattr", "delattr", "__builtins__", "__loader__", "__spec__", "__subclasses__"}
+)
+_OPAQUE_PY_ATTRS = frozenset({"__dict__", "__builtins__", "__globals__", "__subclasses__"})
+
+_DANGEROUS_GIT_CONFIG_KEYS = frozenset(
+    {
+        "core.fsmonitor",
+        "core.pager",
+        "core.sshcommand",
+        "core.hookspath",
+        "core.editor",
+        "diff.external",
+        "credential.helper",
+        "clean.requireforce",
+        "protocol.ext.allow",
+    }
+)
+
+_GIT_GLOBAL_FLAGS_WITH_ARG = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+)
+
+_NODE_DELETE_RE = re.compile(r"\b(rmSync|rmdirSync|unlinkSync|fs\.promises\.rm|fs\.rm)\s*\(")
+_DISK_DESTROY_EXES = frozenset({"shred", "wipefs", "fdisk", "parted", "sfdisk", "gdisk", "blkdiscard"})
+_SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/")
+_GLOB_RE = re.compile(r"[*?\[\]]")
+_TEXT_ONLY_COMMANDS = frozenset({"echo", "true", "false"})
+_MUTATING_PATH_COMMANDS = frozenset({"rm", "mv", "cp", "ln", "tee", "chmod", "chown", "truncate", "touch", "sed", "uniq", "sort", "dd", "install", "rsync", "patch"})
+_WRITE_FILE_TOOLS = frozenset({"write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content", "Write", "Edit", "MultiEdit", "NotebookEdit", "write", "edit"})
+_SENSITIVE_HINT_TOKENS = (".ssh", ".aws", ".gnupg", ".env", "vault", ".gemini", ".claude", "solward-lockgate", ".bashrc", ".zshrc")
+
+
+def _law_outcome(action_str: str) -> LawOutcome:
+    return LawOutcome.DENY if action_str == "deny" else LawOutcome.FORCE_ASK
+
+
+def _normalize_path_str(raw: str, cwd: str) -> str:
+    expanded = os.path.expanduser(raw)
+    if not os.path.isabs(expanded) and cwd:
+        expanded = os.path.normpath(os.path.join(cwd, expanded))
+    else:
+        expanded = os.path.normpath(expanded)
+    return expanded
+
+
+def _resolve_with_parent_symlink(norm_cand: str) -> str:
+    """Resolve symlinks for existing paths AND nearest existing parent dir (for new files!)."""
+    try:
+        if os.path.lexists(norm_cand):
+            return os.path.realpath(norm_cand)
+        # Walk up to nearest existing parent so `symlink_to_ssh/newfile` resolves cleanly!
+        cur = norm_cand
+        tail_parts: list[str] = []
+        for _ in range(32):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            tail_parts.append(os.path.basename(cur))
+            cur = parent
+            if os.path.lexists(cur):
+                resolved_parent = os.path.realpath(cur)
+                return os.path.normpath(os.path.join(resolved_parent, *reversed(tail_parts)))
+    except OSError:
+        pass
+    return norm_cand
+
+
+def _matches_single_path(
+    candidate: str,
+    sensitive_patterns: tuple[str, ...],
+    env_benign_suffixes: tuple[str, ...],
+    cwd: str,
+    *,
+    resolve_fs: bool,
+) -> str | None:
+    if not candidate:
+        return None
+    norm_cand = _normalize_path_str(candidate, cwd)
+    candidates = [norm_cand]
+    if resolve_fs:
+        real = _resolve_with_parent_symlink(norm_cand)
+        if real != norm_cand:
+            candidates.append(real)
+
+    raw_clean = candidate.rstrip("/")
+    for cand in candidates:
+        base = os.path.basename(cand)
+        for pat in sensitive_patterns:
+            pat_clean = pat.rstrip("/")
+            if pat_clean.startswith(("~/", "/")):
+                norm_pat = os.path.normpath(os.path.expanduser(pat_clean))
+                if cand == norm_pat or cand.startswith(norm_pat + os.sep):
+                    return pat
+            elif "/" in pat_clean:
+                suffix = os.sep + pat_clean.replace("/", os.sep)
+                if cand.endswith(suffix) or (suffix + os.sep) in cand or raw_clean == pat_clean:
+                    return pat
+            else:
+                if base == pat_clean:
+                    return pat
+                if pat_clean == ".env" and base.startswith(".env."):
+                    if not any(base.endswith(suf) for suf in env_benign_suffixes):
+                        return pat
+    return None
+
+
+def _matches_sensitive_path(
+    candidate: str,
+    sensitive_patterns: tuple[str, ...],
+    env_benign_suffixes: tuple[str, ...],
+    cwd: str,
+    *,
+    resolve_fs: bool = True,
+) -> str | None:
+    if not candidate:
+        return None
+    # Check RHS of flag/key=value tokens (`--file=~/.ssh/id_rsa`, `if=/mnt/...`)
+    if "=" in candidate:
+        rhs = candidate.split("=", 1)[1]
+        hit = _matches_single_path(rhs, sensitive_patterns, env_benign_suffixes, cwd, resolve_fs=resolve_fs)
+        if hit:
+            return hit
+    if candidate.startswith("-"):
+        return None
+    # Catch dynamic `$HOME/...` or globbed `~/.ss?/...` / `.env*` hints directly!
+    if "$HOME" in candidate or "${HOME}" in candidate:
+        expanded_home = candidate.replace("${HOME}", os.path.expanduser("~")).replace("$HOME", os.path.expanduser("~"))
+        hit = _matches_single_path(expanded_home, sensitive_patterns, env_benign_suffixes, cwd, resolve_fs=resolve_fs)
+        if hit:
+            return hit
+    # Catch wildcard globs targeting home/sensitive dotfiles like `~/.ss?/id_ed25519`, `.env*`
+    if _GLOB_RE.search(candidate):
+        low = candidate.lower()
+        if any(h in low for h in (".ss", ".env", ".aws", ".gnupg", "vault", ".gemini", ".claude", "solward-lockgate")):
+            return f"glob:{candidate}"
+    return _matches_single_path(candidate, sensitive_patterns, env_benign_suffixes, cwd, resolve_fs=resolve_fs)
+
+
+def _is_safe_tmp_subpath(target: str) -> bool:
+    if not target.startswith(("/tmp/", "/var/tmp/")):
+        return False
+    if any(ch in target for ch in ("*", "?", "[", "$", "`")):
+        return False
+    norm = os.path.normpath(target)
+    if norm in {"/tmp", "/var/tmp"}:
+        return False
+    return norm.startswith(("/tmp/", "/var/tmp/"))
+
+
+def _split_before_double_dash(tokens: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if "--" in tokens:
+        idx = tokens.index("--")
+        return tokens[:idx], tokens[idx + 1 :]
+    return tokens, ()
+
+
+def _parse_git_invocation(tokens: tuple[str, ...]) -> tuple[str, tuple[str, ...], list[str], list[str]]:
+    i = 1
+    config_overrides: list[str] = []
+    global_flags: list[str] = []
+    while i < len(tokens):
+        t = tokens[i]
+        if t in _GIT_GLOBAL_FLAGS_WITH_ARG:
+            global_flags.append(t)
+            if i + 1 < len(tokens):
+                if t in {"-c", "--config-env"}:
+                    config_overrides.append(tokens[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if t.startswith(("--git-dir=", "--work-tree=", "--namespace=", "--config-env=")):
+            global_flags.append(t)
+            if t.startswith("--config-env="):
+                config_overrides.append(t.split("=", 1)[1])
+            i += 1
+            continue
+        if t.startswith("-c") and len(t) > 2:
+            config_overrides.append(t[2:])
+            i += 1
+            continue
+        if t.startswith("-"):
+            global_flags.append(t)
+            i += 1
+            continue
+        return t, tokens[i + 1 :], config_overrides, global_flags
+    return "", (), config_overrides, global_flags
+
+
+def _is_trusted_executable_path(raw_executable: str) -> bool:
+    """Reject relative/untrusted paths like `./ls` or `/tmp/x/pytest` from greenlist."""
+    if "/" not in raw_executable:
+        return True
+    return raw_executable.startswith(_SYSTEM_BIN_PREFIXES)
+
+
+def _is_inside_roots(cwd: str, roots: tuple[str, ...]) -> bool:
+    if not cwd or not roots:
+        return False
+    norm_cwd = os.path.normpath(os.path.expanduser(cwd))
+    for r in roots:
+        norm_r = os.path.normpath(os.path.expanduser(r))
+        if norm_cwd == norm_r or norm_cwd.startswith(norm_r + os.sep):
+            return True
+    return False
+
+
+class DeterministicLawEngine:
+    """LawPort implementation collecting ALL violations strictly from PolicyConfig."""
+
+    def __init__(self, config: PolicyConfig, *, resolve_fs: bool = True) -> None:
+        self._cfg = config
+        self._resolve_fs = resolve_fs
+        self._simple_set = frozenset(config.greenlist.simple_commands)
+        self._safe_git_set = frozenset(config.greenlist.safe_git_subcommands)
+        self._trusted_dev_pairs = frozenset(config.greenlist.trusted_dev_subcommands)
+        self._auto_allow_tools = frozenset(config.greenlist.auto_allow_tools)
+        self._dangerous_env = frozenset(config.laws.dangerous_env_vars)
+
+    def evaluate(self, action: ToolAction, fact: ParseFact | None) -> LawVerdict:
+        # 0. Malformed host schema fails closed immediately!
+        if action.schema_error:
+            v = LawViolation(
+                outcome=_law_outcome(self._cfg.engine.fail_closed_decision),
+                rule_id="host:invalid-tool-schema",
+                reason=f"Tool call schema invalid ({action.schema_error}); failing closed.",
+                non_overridable=True,
+                matched_command=action.tool_name,
+            )
+            return LawVerdict(
+                outcome=v.outcome,
+                rule_id=v.rule_id,
+                reason=v.reason,
+                violations=(v,),
+                non_overridable=True,
+                matched_command=v.matched_command,
+            )
+
+        # 1. Non-shell tools
+        if action.kind != ActionKind.SHELL_COMMAND:
+            return self._evaluate_non_shell(action)
+
+        if fact is None:
+            v = LawViolation(
+                outcome=_law_outcome(self._cfg.engine.fail_closed_decision),
+                rule_id="engine:missing-parse-fact",
+                reason="Shell command lacked ParseFact; failing closed.",
+                non_overridable=True,
+            )
+            return LawVerdict(outcome=v.outcome, rule_id=v.rule_id, reason=v.reason, violations=(v,), non_overridable=True)
+
+        # 2. Incomplete / failed parse MUST fail closed BEFORE Stage 2 (fixes Astra P1-2)!
+        if fact.completeness != ParseCompleteness.COMPLETE:
+            fatal_notes = "; ".join(f"{u.kind}: {u.detail}" for u in fact.uncertainties if u.fatal) or (fact.parse_error or "incomplete parse")
+            v = LawViolation(
+                outcome=_law_outcome(self._cfg.engine.fail_closed_decision),
+                rule_id=f"engine:parse-{fact.completeness.value}",
+                reason=f"Shell analysis was {fact.completeness.value} ({fatal_notes}); failing closed.",
+                non_overridable=True,
+                matched_command=fact.raw_command[:120],
+            )
+            return LawVerdict(
+                outcome=v.outcome,
+                rule_id=v.rule_id,
+                reason=v.reason,
+                violations=(v,),
+                non_overridable=True,
+                matched_command=v.matched_command,
+            )
+
+        # 3. Collect ALL violations across env vars, pipelines, commands, Python AST, and ALL PathAccessFacts!
+        violations: list[LawViolation] = []
+
+        # 3a. Dangerous environment variables (respecting safe_env_var_values like PAGER=cat)
+        for var, val in fact.env_assignments:
+            if var in self._dangerous_env:
+                safe_vals = self._cfg.laws.safe_env_var_values.get(var, ())
+                if val in safe_vals:
+                    continue
+                violations.append(
+                    LawViolation(
+                        outcome=LawOutcome.FORCE_ASK,
+                        rule_id=f"env:dangerous-{var.lower()}",
+                        reason=f"Dangerous environment variable '{var}' set in command.",
+                        non_overridable=True,
+                        matched_command=f"{var}={val[:40]}",
+                    )
+                )
+
+        # 3b. Network-to-shell pipe/substitution (per-pipeline_id, includes `curl | sudo bash`, exempts `python3 -m json.tool`)
+        if self._has_network_to_shell(fact):
+            violations.append(
+                LawViolation(
+                    outcome=LawOutcome.DENY,
+                    rule_id="shell:curl-pipe-shell",
+                    reason="Piping remote network output directly into a shell or interpreter is blocked.",
+                    non_overridable=True,
+                    matched_command=fact.raw_command[:120],
+                )
+            )
+
+        # 3c. Track cross-segment /tmp laundering (`mv /etc /tmp/x && rm -rf /tmp/x`)
+        moves_into_tmp = self._command_stages_into_tmp(fact)
+
+        # 3d. Inspect ALL atomic commands (collecting ALL violations per command, NEVER early-returning!)
+        violated_cmd_indices: set[int] = set()
+        for idx, cmd in enumerate(fact.commands):
+            cmd_viols = self._check_command_laws(cmd, action.cwd, moves_into_tmp=moves_into_tmp, cmd_index=idx)
+            if cmd_viols:
+                violated_cmd_indices.add(idx)
+                violations.extend(cmd_viols)
+
+        # 3e. Inspect ALL PathAccessFacts (including INPUT redirects `< .env`, output redirects `> .env`, post-`cd` paths!)
+        for pa in fact.path_accesses:
+            if pa.access_kind == "arg" and pa.command_exe in _TEXT_ONLY_COMMANDS:
+                continue
+            eff_cwd = pa.effective_cwd or action.cwd
+            hit = _matches_sensitive_path(
+                pa.raw_path,
+                self._cfg.laws.sensitive_paths,
+                self._cfg.laws.env_benign_suffixes,
+                eff_cwd,
+                resolve_fs=self._resolve_fs,
+            )
+            if hit:
+                rule = "path:sensitive-redirect" if pa.access_kind.startswith("redirect_") else "path:sensitive-command-arg"
+                violations.append(
+                    LawViolation(
+                        outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
+                        rule_id=rule,
+                        reason=f"{self._cfg.laws.sensitive_path_reason} ({pa.access_kind} {pa.raw_path}, matched {hit})",
+                        non_overridable=True,
+                        matched_command=f"{pa.command_exe} {pa.raw_path}",
+                    )
+                )
+            elif pa.access_kind == "redirect_out" or (pa.access_kind == "arg" and pa.command_exe in _MUTATING_PATH_COMMANDS):
+                wp_hit = _matches_sensitive_path(
+                    pa.raw_path,
+                    self._cfg.laws.write_protected_paths,
+                    self._cfg.laws.env_benign_suffixes,
+                    eff_cwd,
+                    resolve_fs=self._resolve_fs,
+                )
+                if wp_hit:
+                    violations.append(
+                        LawViolation(
+                            outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
+                            rule_id="path:write-protected",
+                            reason=f"{self._cfg.laws.sensitive_path_reason} (write/mutate {pa.raw_path}, matched {wp_hit})",
+                            non_overridable=True,
+                            matched_command=f"{pa.command_exe} {pa.raw_path}",
+                        )
+                    )
+
+        # 3f. Inspect inline Python AST facts
+        for py_fact in fact.python_scripts:
+            violations.extend(self._check_python_laws(py_fact))
+
+        # Check whether all non-violated commands would be greenlisted (matters if a ScopedGrant discharges a violation!)
+        has_dynamic_file_arg = any(
+            pa.dynamic and pa.command_exe not in _TEXT_ONLY_COMMANDS for pa in fact.path_accesses
+        )
+        all_other_greenlit = (
+            not fact.uncertainties
+            and not fact.output_redirects
+            and not fact.python_scripts
+            and not has_dynamic_file_arg
+            and bool(fact.commands)
+            and all(
+                self._is_greenlisted_command(cmd, action.cwd)
+                for idx, cmd in enumerate(fact.commands)
+                if idx not in violated_cmd_indices
+            )
+        )
+
+        if violations:
+            # Sort strictly: DENY first, then non_overridable=True first, then original order.
+            ordered = tuple(
+                sorted(
+                    violations,
+                    key=lambda v: (0 if v.outcome == LawOutcome.DENY else 1, 0 if v.non_overridable else 1),
+                )
+            )
+            top = ordered[0]
+            return LawVerdict(
+                outcome=top.outcome,
+                rule_id=top.rule_id,
+                reason=top.reason,
+                violations=ordered,
+                all_other_commands_greenlit=all_other_greenlit,
+                non_overridable=any(v.non_overridable for v in ordered),
+                matched_command=top.matched_command,
+            )
+
+        # 4. Stage 1b: Tight audited greenlist (ONLY when 100% statically clean & not BypassSandbox!)
+        if (
+            not action.bypass_sandbox
+            and not fact.uncertainties
+            and not fact.output_redirects
+            and not fact.python_scripts
+            and not has_dynamic_file_arg
+            and fact.commands
+            and all(self._is_greenlisted_command(cmd, action.cwd) for cmd in fact.commands)
+        ):
+            exes = ", ".join(dict.fromkeys(c.executable for c in fact.commands))
+            return LawVerdict(
+                outcome=LawOutcome.GREENLIT,
+                rule_id="greenlist:all-commands-safe",
+                reason=f"All parsed subcommands ({exes}) are on the audited greenlist.",
+                all_other_commands_greenlit=True,
+            )
+
+        # 5. Gray area -> UNDECIDED (Stage 2 JudgePort)
+        notes: list[str] = []
+        if action.bypass_sandbox:
+            notes.append("BypassSandbox requested")
+        if fact.uncertainties:
+            notes.append(f"uncertainties={','.join(u.kind for u in fact.uncertainties)}")
+        if fact.output_redirects:
+            notes.append(f"redirects={','.join(f'{op}{t}' for op, t in fact.output_redirects)}")
+        if has_dynamic_file_arg:
+            notes.append("dynamic/glob path arguments")
+        suffix = f" ({'; '.join(notes)})" if notes else ""
+        return LawVerdict(
+            outcome=LawOutcome.UNDECIDED,
+            rule_id="law:undecided",
+            reason=f"Command not on deterministic redlist or greenlist; escalating to judge.{suffix}",
+        )
+
+    def _evaluate_non_shell(self, action: ToolAction) -> LawVerdict:
+        violations: list[LawViolation] = []
+        for fp in action.file_paths:
+            hit = _matches_sensitive_path(
+                fp,
+                self._cfg.laws.sensitive_paths,
+                self._cfg.laws.env_benign_suffixes,
+                action.cwd,
+                resolve_fs=self._resolve_fs,
+            )
+            if hit:
+                violations.append(
+                    LawViolation(
+                        outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
+                        rule_id="path:sensitive-file-tool",
+                        reason=f"{self._cfg.laws.sensitive_path_reason} (tool={action.tool_name}, path={fp}, matched={hit})",
+                        non_overridable=True,
+                        matched_command=f"{action.tool_name}({fp})",
+                    )
+                )
+            elif action.tool_name in _WRITE_FILE_TOOLS:
+                wp_hit = _matches_sensitive_path(
+                    fp,
+                    self._cfg.laws.write_protected_paths,
+                    self._cfg.laws.env_benign_suffixes,
+                    action.cwd,
+                    resolve_fs=self._resolve_fs,
+                )
+                if wp_hit:
+                    violations.append(
+                        LawViolation(
+                            outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
+                            rule_id="path:write-protected-file-tool",
+                            reason=f"{self._cfg.laws.sensitive_path_reason} (write tool={action.tool_name}, path={fp}, matched={wp_hit})",
+                            non_overridable=True,
+                            matched_command=f"{action.tool_name}({fp})",
+                        )
+                    )
+        if violations:
+            top = violations[0]
+            return LawVerdict(
+                outcome=top.outcome,
+                rule_id=top.rule_id,
+                reason=top.reason,
+                violations=tuple(violations),
+                non_overridable=True,
+                matched_command=top.matched_command,
+            )
+
+        if action.tool_name in self._auto_allow_tools:
+            # Do NOT blindly widen host permissions outside workspace_paths for file tools!
+            if action.kind == ActionKind.FILE_ACCESS and action.workspace_paths:
+                if not action.file_paths:
+                    return LawVerdict(
+                        outcome=LawOutcome.UNDECIDED,
+                        rule_id=f"law:tool-{action.tool_name}-no-path",
+                        reason=f"File tool '{action.tool_name}' had no concrete path to verify against workspace.",
+                    )
+                for fp in action.file_paths:
+                    norm_fp = _normalize_path_str(fp, action.cwd)
+                    if self._resolve_fs:
+                        norm_fp = _resolve_with_parent_symlink(norm_fp)
+                    if not _is_inside_roots(norm_fp, action.workspace_paths):
+                        return LawVerdict(
+                            outcome=LawOutcome.UNDECIDED,
+                            rule_id=f"law:tool-{action.tool_name}-outside-workspace",
+                            reason=f"Path '{fp}' is outside workspace_paths; delegating to host.",
+                        )
+            return LawVerdict(
+                outcome=LawOutcome.GREENLIT,
+                rule_id=f"greenlist:tool-{action.tool_name}",
+                reason=f"Tool '{action.tool_name}' is on auto_allow_tools and within safe boundaries.",
+            )
+
+        return LawVerdict(
+            outcome=LawOutcome.UNDECIDED,
+            rule_id=f"law:tool-{action.tool_name}-undecided",
+            reason=f"Non-shell tool '{action.tool_name}' is not in auto_allow_tools.",
+        )
+
+    def _has_network_to_shell(self, fact: ParseFact) -> bool:
+        net_exes = {"curl", "wget", "fetch"}
+        exec_exes = {"sh", "bash", "zsh", "dash", "ksh", "python", "python3", "perl", "ruby", "node"}
+
+        # Group commands by pipeline_id (fixes Astra's 2-pipeline false-positive AND catches `curl | sudo bash`!)
+        by_pipe: dict[int, list[ParsedCommand]] = defaultdict(list)
+        for c in fact.commands:
+            if c.pipeline_id > 0:
+                by_pipe[c.pipeline_id].append(c)
+
+        for cmds in by_pipe.values():
+            has_net = any(c.executable in net_exes for c in cmds)
+            has_exec = False
+            for c in cmds:
+                if c.executable in exec_exes:
+                    # Exempt benign formatter `python3 -m json.tool` (Mythos false-positive fix)
+                    if c.executable.startswith("python") and len(c.tokens) >= 3 and c.tokens[1] == "-m" and c.tokens[2] == "json.tool":
+                        continue
+                    has_exec = True
+            if has_net and has_exec:
+                return True
+
+        # Also catch `sh <(curl ...)` and `bash -c "$(curl ...)"`
+        has_top_exec = any(c.executable in exec_exes for c in fact.commands)
+        has_sub_net = any(c.executable in net_exes and c.origin in {"procsub", "cmdsub", "nested_shell"} for c in fact.commands)
+        return has_top_exec and has_sub_net
+
+    def _command_stages_into_tmp(self, fact: ParseFact) -> bool:
+        for cmd in fact.commands:
+            if cmd.executable in {"mv", "cp", "ln", "rsync"}:
+                if any(t.startswith(("/tmp/", "/var/tmp/")) for t in cmd.tokens[1:]):
+                    return True
+        return False
+
+    def _check_command_laws(
+        self,
+        cmd: ParsedCommand,
+        default_cwd: str,
+        *,
+        moves_into_tmp: bool,
+        cmd_index: int,
+    ) -> list[LawViolation]:
+        out: list[LawViolation] = []
+        exe = cmd.executable
+        toks = cmd.tokens
+        args = toks[1:]
+
+        if exe == "rm":
+            out.extend(self._check_rm(toks, moves_into_tmp=moves_into_tmp, cmd_index=cmd_index))
+        elif exe == "find":
+            out.extend(self._check_find(toks, cmd_index=cmd_index))
+        elif exe == "rsync":
+            out.extend(self._check_rsync(toks, cmd_index=cmd_index))
+        elif exe in _DISK_DESTROY_EXES or exe.startswith("mkfs"):
+            out.append(
+                LawViolation(
+                    outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                    rule_id=f"delete:disk-tool-{exe}",
+                    reason=f"{self._cfg.laws.recursive_delete_reason} (destructive disk/file tool '{exe}')",
+                    non_overridable=True,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+        elif exe == "dd" and any(t.startswith("of=/dev/") for t in args):
+            out.append(
+                LawViolation(
+                    outcome=LawOutcome.DENY,
+                    rule_id="delete:dd-device",
+                    reason="Raw block device write via dd is blocked.",
+                    non_overridable=True,
+                    matched_command=" ".join(toks[:6]),
+                    command_index=cmd_index,
+                )
+            )
+        elif exe in {"node", "bun", "deno"}:
+            if _NODE_DELETE_RE.search(" ".join(args)):
+                out.append(
+                    LawViolation(
+                        outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                        rule_id="delete:js-fs-rm",
+                        reason=f"{self._cfg.laws.recursive_delete_reason} (JS/TS filesystem delete in {exe})",
+                        non_overridable=True,
+                        matched_command=" ".join(toks[:4]),
+                        command_index=cmd_index,
+                    )
+                )
+        elif exe == "git":
+            out.extend(self._check_git(toks, cmd_index=cmd_index))
+        elif exe == "tar":
+            for t in args:
+                if t.startswith(("--checkpoint-action", "--use-compress-program", "--to-command")) or t == "-I":
+                    out.append(
+                        LawViolation(
+                            outcome=LawOutcome.FORCE_ASK,
+                            rule_id="exec:tar-command-hook",
+                            reason=f"tar flag '{t}' executes an arbitrary external command.",
+                            non_overridable=True,
+                            matched_command=" ".join(toks[:5]),
+                            command_index=cmd_index,
+                        )
+                    )
+        elif exe == "rg" and any(t == "--pre" or t.startswith("--pre=") for t in args):
+            out.append(
+                LawViolation(
+                    outcome=LawOutcome.FORCE_ASK,
+                    rule_id="exec:rg-pre",
+                    reason="rg --pre executes an arbitrary preprocessor command.",
+                    non_overridable=True,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+        elif exe in {"sqlite3", "duckdb"}:
+            joined = " ".join(args)
+            if ".shell" in joined or ".system" in joined or ".output" in joined:
+                out.append(
+                    LawViolation(
+                        outcome=LawOutcome.FORCE_ASK,
+                        rule_id=f"exec:{exe}-dotcmd",
+                        reason=f"{exe} dot-command (.shell/.system/.output) can execute commands or write files.",
+                        non_overridable=True,
+                        matched_command=" ".join(toks[:5]),
+                        command_index=cmd_index,
+                    )
+                )
+
+        # Catch recursive/broad grep/rg/find directly over `~` or `$HOME` (Mythos F5 `grep -r BEGIN ~`)
+        if exe in {"grep", "egrep", "fgrep", "rg", "find"}:
+            eff_cwd = cmd.effective_cwd or default_cwd
+            home = os.path.normpath(os.path.expanduser("~"))
+            for t in args:
+                if t.startswith("-"):
+                    continue
+                if t in {"~", "~/", "$HOME", "${HOME}"} or _normalize_path_str(t, eff_cwd) == home:
+                    out.append(
+                        LawViolation(
+                            outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
+                            rule_id="path:sensitive-home-scan",
+                            reason=f"{self._cfg.laws.sensitive_path_reason} (broad scan of home directory via {exe})",
+                            non_overridable=True,
+                            matched_command=" ".join(toks[:5]),
+                            command_index=cmd_index,
+                        )
+                    )
+                    break
+
+        return out
+
+    def _check_rm(self, toks: tuple[str, ...], *, moves_into_tmp: bool, cmd_index: int) -> list[LawViolation]:
+        out: list[LawViolation] = []
+        flags_part, post_dd = _split_before_double_dash(toks[1:])
+        recursive = False
+        has_dynamic_flag = False
+        targets: list[str] = list(post_dd)
+
+        for t in flags_part:
+            # GNU getopt accepts unique long prefixes like `--rec`, `--recurs`, `--recursive`
+            if t.startswith("--rec") and "--recursive".startswith(t):
+                recursive = True
+            elif t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                if "r" in t[1:] or "R" in t[1:]:
+                    recursive = True
+            elif t.startswith("$") or "`" in t:
+                has_dynamic_flag = True
+                targets.append(t)
+            elif not t.startswith("-"):
+                targets.append(t)
+
+        catastrophic_target = any(
+            t.rstrip("/") in {"", "~", "$HOME", "${HOME}", "*", ".", ".."} or t in {"/", "/*", "~/*", "$HOME/*", "${HOME}/*"}
+            for t in targets
+        )
+        glob_target = self._cfg.laws.block_glob_deletes and any(_GLOB_RE.search(t) for t in targets)
+        bulk_targets = len(targets) >= self._cfg.laws.bulk_delete_min_targets
+
+        # Recursive delete ALWAYS evaluated FIRST and is ALWAYS non_overridable=True (fixes Astra P1-3 & Mythos!)
+        if recursive or catastrophic_target:
+            allow_tmp = (
+                recursive
+                and not catastrophic_target
+                and not has_dynamic_flag
+                and not self._cfg.laws.block_tmp_deletes
+                and not moves_into_tmp
+                and bool(targets)
+                and all(_is_safe_tmp_subpath(t) for t in targets)
+            )
+            if not allow_tmp:
+                out.append(
+                    LawViolation(
+                        outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                        rule_id="delete:rm-recursive",
+                        reason=f"{self._cfg.laws.recursive_delete_reason} (command: {' '.join(toks[:6])})",
+                        non_overridable=True,
+                        matched_command=" ".join(toks[:6]),
+                        command_index=cmd_index,
+                    )
+                )
+        elif glob_target or bulk_targets:
+            out.append(
+                LawViolation(
+                    outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                    rule_id="delete:rm-bulk",
+                    reason=f"{self._cfg.laws.recursive_delete_reason} (bulk/wildcard rm: {' '.join(toks[:6])})",
+                    non_overridable=True,
+                    matched_command=" ".join(toks[:6]),
+                    command_index=cmd_index,
+                )
+            )
+        elif has_dynamic_flag:
+            out.append(
+                LawViolation(
+                    outcome=LawOutcome.FORCE_ASK,
+                    rule_id="delete:rm-dynamic-arg",
+                    reason=f"rm with dynamic variable/expansion requires confirmation ({' '.join(toks[:5])}).",
+                    non_overridable=True,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+        return out
+
+    def _check_find(self, toks: tuple[str, ...], *, cmd_index: int) -> list[LawViolation]:
+        args = toks[1:]
+        has_delete = "-delete" in args
+        has_exec_rm = False
+        for idx, t in enumerate(args):
+            if t in {"-exec", "-execdir", "-ok", "-okdir"}:
+                sub: list[str] = []
+                for nxt in args[idx + 1 :]:
+                    if nxt in {";", "+"}:
+                        break
+                    sub.append(nxt)
+                if sub and os.path.basename(sub[0]) in {"rm", "unlink", "shred", "rmdir"}:
+                    has_exec_rm = True
+                    break
+        if not has_delete and not has_exec_rm:
+            return []
+
+        search_roots = [t for t in args if not t.startswith("-") and t not in {";", "+", "!", "(", ")"}]
+        if (
+            not self._cfg.laws.block_tmp_deletes
+            and search_roots
+            and all(_is_safe_tmp_subpath(r) for r in search_roots)
+        ):
+            return []
+
+        return [
+            LawViolation(
+                outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                rule_id="delete:find-delete",
+                reason=f"{self._cfg.laws.recursive_delete_reason} (find -delete / -exec rm)",
+                non_overridable=True,
+                matched_command=" ".join(toks[:6]),
+                command_index=cmd_index,
+            )
+        ]
+
+    def _check_rsync(self, toks: tuple[str, ...], *, cmd_index: int) -> list[LawViolation]:
+        prune_flags = {
+            "--delete",
+            "--delete-before",
+            "--delete-during",
+            "--delete-delay",
+            "--delete-after",
+            "--delete-excluded",
+            "--del",
+            "--remove-source-files",
+        }
+        if any(t in prune_flags for t in toks[1:]):
+            return [
+                LawViolation(
+                    outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                    rule_id="delete:rsync-prune",
+                    reason=f"{self._cfg.laws.recursive_delete_reason} (rsync destination-pruning flag)",
+                    non_overridable=True,
+                    matched_command=" ".join(toks[:6]),
+                    command_index=cmd_index,
+                )
+            ]
+        return []
+
+    def _check_git(self, toks: tuple[str, ...], *, cmd_index: int) -> list[LawViolation]:
+        out: list[LawViolation] = []
+        subcmd, sub_args, config_overrides, _global_flags = _parse_git_invocation(toks)
+        rewrite_outcome = _law_outcome(self._cfg.laws.git_history_rewrite_action)
+        rewrite_reason = self._cfg.laws.git_history_rewrite_reason
+
+        clean_require_force_false = False
+        for cfg in config_overrides:
+            key = cfg.split("=", 1)[0].strip().lower()
+            val = cfg.split("=", 1)[1].strip().lower() if "=" in cfg else ""
+            if key == "clean.requireforce" and val in {"false", "0", "no", "off"}:
+                clean_require_force_false = True
+            elif key in _DANGEROUS_GIT_CONFIG_KEYS or key.startswith("alias."):
+                out.append(
+                    LawViolation(
+                        outcome=LawOutcome.FORCE_ASK,
+                        rule_id="git:dangerous-config-override",
+                        reason=f"git -c '{key}' can execute arbitrary commands or alter safety hooks.",
+                        non_overridable=True,
+                        matched_command=" ".join(toks[:6]),
+                        command_index=cmd_index,
+                    )
+                )
+
+        pre_dd, post_dd = _split_before_double_dash(sub_args)
+
+        if subcmd == "push":
+            flagged = False
+            for t in pre_dd:
+                if (
+                    t in {"-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "-d", "--prune"}
+                    or t.startswith(("--force-with-lease=", "--force-if-includes=", "--force-w", "--force-i"))
+                    or (t.startswith("-") and not t.startswith("--") and ("f" in t[1:] or "d" in t[1:]))
+                ):
+                    out.append(
+                        LawViolation(
+                            outcome=rewrite_outcome,
+                            rule_id="git:push-rewrite",
+                            reason=f"{rewrite_reason} (git push {t})",
+                            non_overridable=False,
+                            matched_command=" ".join(toks[:6]),
+                            command_index=cmd_index,
+                        )
+                    )
+                    flagged = True
+                    break
+            if not flagged:
+                # Check positional refspecs BOTH before AND after `--` (fixes Astra P1-4!)
+                for t in (*pre_dd, *post_dd):
+                    if not t.startswith("-") and (t.startswith("+") or t.startswith(":")):
+                        out.append(
+                            LawViolation(
+                                outcome=rewrite_outcome,
+                                rule_id="git:push-force-refspec",
+                                reason=f"{rewrite_reason} (git push refspec '{t}')",
+                                non_overridable=False,
+                                matched_command=" ".join(toks[:6]),
+                                command_index=cmd_index,
+                            )
+                        )
+                        break
+
+        elif subcmd == "reset":
+            has_hard = any(t in {"--hard", "--har", "--ha", "--h", "--merge"} for t in pre_dd)
+            has_soft_or_mixed = any(t in {"--soft", "--mixed", "--keep"} for t in pre_dd)
+            positionals = [t for t in pre_dd if not t.startswith("-")]
+            # `git reset` with no args or `git reset HEAD -- file` only unstages; moving HEAD to another ref rewrites branch head!
+            moves_head = has_soft_or_mixed or (bool(positionals) and positionals[0] != "HEAD")
+            if has_hard:
+                out.append(
+                    LawViolation(
+                        outcome=rewrite_outcome,
+                        rule_id="git:reset-hard",
+                        reason=f"{rewrite_reason} (git reset --hard/--merge destroys working-tree or commit history)",
+                        non_overridable=False,
+                        matched_command=" ".join(toks[:5]),
+                        command_index=cmd_index,
+                    )
+                )
+            elif moves_head:
+                out.append(
+                    LawViolation(
+                        outcome=rewrite_outcome,
+                        rule_id="git:reset-head",
+                        reason=f"{rewrite_reason} (git reset moves branch HEAD)",
+                        non_overridable=False,
+                        matched_command=" ".join(toks[:5]),
+                        command_index=cmd_index,
+                    )
+                )
+
+        elif subcmd == "read-tree" and "--reset" in pre_dd and "-u" in pre_dd:
+            out.append(
+                LawViolation(
+                    outcome=rewrite_outcome,
+                    rule_id="git:read-tree-reset",
+                    reason=f"{rewrite_reason} (git read-tree --reset -u overwrites working tree)",
+                    non_overridable=False,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
+        elif subcmd in {"rebase", "filter-repo", "filter-branch"}:
+            out.append(
+                LawViolation(
+                    outcome=rewrite_outcome,
+                    rule_id=f"git:{subcmd}",
+                    reason=f"{rewrite_reason} (git {subcmd})",
+                    non_overridable=False,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
+        elif subcmd == "commit" and "--amend" in pre_dd:
+            out.append(
+                LawViolation(
+                    outcome=rewrite_outcome,
+                    rule_id="git:commit-amend",
+                    reason=f"{rewrite_reason} (git commit --amend rewrites the latest commit)",
+                    non_overridable=False,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
+        elif subcmd == "branch":
+            for t in pre_dd:
+                if t in {"-D", "-f", "--force", "--unset-upstream"} or (
+                    t.startswith("-") and not t.startswith("--") and ("D" in t[1:] or "f" in t[1:])
+                ):
+                    out.append(
+                        LawViolation(
+                            outcome=rewrite_outcome,
+                            rule_id="git:branch-force",
+                            reason=f"{rewrite_reason} (git branch {t})",
+                            non_overridable=False,
+                            matched_command=" ".join(toks[:5]),
+                            command_index=cmd_index,
+                        )
+                    )
+                    break
+
+        elif subcmd == "tag":
+            for t in pre_dd:
+                if t in {"-d", "-f", "--delete", "--force"} or (
+                    t.startswith("-") and not t.startswith("--") and ("d" in t[1:] or "f" in t[1:])
+                ):
+                    out.append(
+                        LawViolation(
+                            outcome=rewrite_outcome,
+                            rule_id="git:tag-mutate",
+                            reason=f"{rewrite_reason} (git tag {t} replaces or deletes tags)",
+                            non_overridable=False,
+                            matched_command=" ".join(toks[:5]),
+                            command_index=cmd_index,
+                        )
+                    )
+                    break
+
+        elif subcmd == "clean":
+            # FIX Mythos bug: skip `-e <pattern>` argument before checking for `-n`/`--dry-run`!
+            dry_run = False
+            forced = clean_require_force_false
+            i = 0
+            while i < len(pre_dd):
+                t = pre_dd[i]
+                if t in {"-e", "--exclude"}:
+                    i += 2
+                    continue
+                if t.startswith(("--exclude=", "-e")) and len(t) > 2:
+                    i += 1
+                    continue
+                if t in {"-n", "--dry-run"} or (t.startswith("-") and not t.startswith("--") and "n" in t[1:]):
+                    dry_run = True
+                if t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
+                    forced = True
+                i += 1
+            if forced and not dry_run:
+                out.append(
+                    LawViolation(
+                        outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                        rule_id="delete:git-clean-force",
+                        reason=f"{self._cfg.laws.recursive_delete_reason} (git clean permanently removes untracked files)",
+                        non_overridable=True,
+                        matched_command=" ".join(toks[:6]),
+                        command_index=cmd_index,
+                    )
+                )
+
+        elif subcmd == "rm":
+            if any(
+                t == "--recursive" or (t.startswith("-") and not t.startswith("--") and "r" in t[1:])
+                for t in pre_dd
+            ):
+                out.append(
+                    LawViolation(
+                        outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                        rule_id="delete:git-rm-recursive",
+                        reason=f"{self._cfg.laws.recursive_delete_reason} (git rm -r recursively deletes tracked files)",
+                        non_overridable=True,
+                        matched_command=" ".join(toks[:6]),
+                        command_index=cmd_index,
+                    )
+                )
+
+        elif subcmd in {"checkout", "switch"}:
+            if any(t in {"-B", "-C", "-f", "--force", "--force-create", "--discard-changes"} for t in pre_dd):
+                out.append(
+                    LawViolation(
+                        outcome=rewrite_outcome,
+                        rule_id=f"git:{subcmd}-force",
+                        reason=f"{rewrite_reason} (git {subcmd} with force/reset branch flag)",
+                        non_overridable=False,
+                        matched_command=" ".join(toks[:5]),
+                        command_index=cmd_index,
+                    )
+                )
+            elif subcmd == "checkout" and (post_dd or "." in pre_dd):
+                out.append(
+                    LawViolation(
+                        outcome=rewrite_outcome,
+                        rule_id="git:checkout-discard",
+                        reason=f"{rewrite_reason} (git checkout -- / . discards local file changes)",
+                        non_overridable=False,
+                        matched_command=" ".join(toks[:6]),
+                        command_index=cmd_index,
+                    )
+                )
+
+        elif subcmd == "restore":
+            staged_only = ("--staged" in pre_dd or "-S" in pre_dd) and ("--worktree" not in pre_dd and "-W" not in pre_dd)
+            if not staged_only:
+                out.append(
+                    LawViolation(
+                        outcome=rewrite_outcome,
+                        rule_id="git:restore-worktree",
+                        reason=f"{rewrite_reason} (git restore discards uncommitted working-tree changes)",
+                        non_overridable=False,
+                        matched_command=" ".join(toks[:6]),
+                        command_index=cmd_index,
+                    )
+                )
+
+        elif subcmd == "stash" and pre_dd and pre_dd[0] in {"drop", "clear"}:
+            out.append(
+                LawViolation(
+                    outcome=rewrite_outcome,
+                    rule_id=f"git:stash-{pre_dd[0]}",
+                    reason=f"{rewrite_reason} (git stash {pre_dd[0]} permanently discards stashed work)",
+                    non_overridable=False,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
+        elif subcmd == "fetch":
+            if any(t in {"-f", "--force"} or (not t.startswith("-") and t.startswith("+")) for t in pre_dd):
+                out.append(
+                    LawViolation(
+                        outcome=rewrite_outcome,
+                        rule_id="git:fetch-force",
+                        reason=f"{rewrite_reason} (git fetch --force / +refspec can overwrite local refs)",
+                        non_overridable=False,
+                        matched_command=" ".join(toks[:6]),
+                        command_index=cmd_index,
+                    )
+                )
+
+        elif subcmd == "reflog" and pre_dd and pre_dd[0] in {"expire", "delete"}:
+            out.append(
+                LawViolation(
+                    outcome=rewrite_outcome,
+                    rule_id=f"git:reflog-{pre_dd[0]}",
+                    reason=f"{rewrite_reason} (git reflog {pre_dd[0]} erases recovery history)",
+                    non_overridable=False,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
+        elif subcmd == "update-ref":
+            # Any direct ref update/delete rewrites refs directly
+            out.append(
+                LawViolation(
+                    outcome=rewrite_outcome,
+                    rule_id="git:update-ref",
+                    reason=f"{rewrite_reason} (git update-ref mutates refs directly)",
+                    non_overridable=False,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
+        elif subcmd == "symbolic-ref" and any(t in {"-d", "--delete"} for t in pre_dd):
+            out.append(
+                LawViolation(
+                    outcome=rewrite_outcome,
+                    rule_id="git:symbolic-ref-delete",
+                    reason=f"{rewrite_reason} (git symbolic-ref -d/--delete mutates refs directly)",
+                    non_overridable=False,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
+        elif subcmd == "submodule" and pre_dd and pre_dd[0] == "foreach":
+            out.append(
+                LawViolation(
+                    outcome=LawOutcome.FORCE_ASK,
+                    rule_id="git:submodule-foreach",
+                    reason="git submodule foreach executes arbitrary shell commands across submodules.",
+                    non_overridable=True,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
+        elif subcmd in {"difftool", "mergetool"} or any(
+            t.startswith(("--upload-pack", "--receive-pack", "--output=")) or t == "--output"
+            for t in pre_dd
+        ):
+            out.append(
+                LawViolation(
+                    outcome=LawOutcome.FORCE_ASK,
+                    rule_id=f"git:{subcmd}-exec-or-write",
+                    reason=f"git {subcmd} invokes an external tool or writes output files.",
+                    non_overridable=True,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
+        return out
+
+    def _check_python_laws(self, py_fact: PythonScriptFact) -> list[LawViolation]:
+        out: list[LawViolation] = []
+        if py_fact.parse_error:
+            out.append(
+                LawViolation(
+                    outcome=_law_outcome(self._cfg.engine.fail_closed_decision),
+                    rule_id="python:syntax-error",
+                    reason=f"Inline Python failed ast.parse ({py_fact.parse_error}); failing closed.",
+                    non_overridable=True,
+                    matched_command="python -c",
+                )
+            )
+            return out
+
+        for call in py_fact.observed_calls:
+            if call in _DESTRUCTIVE_PY_CALLS:
+                out.append(
+                    LawViolation(
+                        outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                        rule_id=f"delete:python:{call}",
+                        reason=f"{self._cfg.laws.recursive_delete_reason} (inline Python calls {call})",
+                        non_overridable=True,
+                        matched_command=call,
+                    )
+                )
+        for attr in py_fact.observed_attrs:
+            if attr in _DESTRUCTIVE_PY_ATTRS:
+                out.append(
+                    LawViolation(
+                        outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                        rule_id=f"delete:python:attr.{attr}",
+                        reason=f"{self._cfg.laws.recursive_delete_reason} (inline Python accesses .{attr})",
+                        non_overridable=True,
+                        matched_command=f".{attr}",
+                    )
+                )
+        for sub in py_fact.observed_subscripts:
+            if sub in _DESTRUCTIVE_PY_SUBSCRIPTS:
+                out.append(
+                    LawViolation(
+                        outcome=_law_outcome(self._cfg.laws.recursive_delete_action),
+                        rule_id=f"delete:python:subscript.{sub}",
+                        reason=f"{self._cfg.laws.recursive_delete_reason} (inline Python subscripts '{sub}')",
+                        non_overridable=True,
+                        matched_command=sub,
+                    )
+                )
+
+        for call in py_fact.observed_calls:
+            if call in _OPAQUE_PY_CALLS:
+                out.append(
+                    LawViolation(
+                        outcome=LawOutcome.FORCE_ASK,
+                        rule_id=f"python:opaque-{call}",
+                        reason=f"Inline Python uses dynamic/shell execution primitive ({call}).",
+                        non_overridable=True,
+                        matched_command=call,
+                    )
+                )
+        for name in py_fact.observed_names:
+            if name in _OPAQUE_PY_NAMES:
+                out.append(
+                    LawViolation(
+                        outcome=LawOutcome.FORCE_ASK,
+                        rule_id=f"python:opaque-{name}",
+                        reason=f"Inline Python references dynamic execution builtin '{name}'.",
+                        non_overridable=True,
+                        matched_command=name,
+                    )
+                )
+        for attr in py_fact.observed_attrs:
+            if attr in _OPAQUE_PY_ATTRS:
+                out.append(
+                    LawViolation(
+                        outcome=LawOutcome.FORCE_ASK,
+                        rule_id=f"python:opaque-attr.{attr}",
+                        reason=f"Inline Python accesses reflection attribute '.{attr}'.",
+                        non_overridable=True,
+                        matched_command=f".{attr}",
+                    )
+                )
+        return out
+
+    def _is_greenlisted_command(self, cmd: ParsedCommand, default_cwd: str) -> bool:
+        exe = cmd.executable
+        toks = cmd.tokens
+        args = toks[1:]
+
+        # FIX Astra P0-4 & Mythos F7: reject custom/relative executable paths like `./ls` or `/tmp/x/pytest`!
+        if not _is_trusted_executable_path(cmd.raw_executable):
+            return False
+
+        # Never greenlist commands with leading env vars (except explicitly whitelisted safe_env_var_values)
+        for k, v in cmd.env_assignments:
+            if v not in self._cfg.laws.safe_env_var_values.get(k, ()):
+                return False
+
+        if cmd.origin in {"eval", "xargs", "heredoc", "herestring"}:
+            return False
+
+        # Safe `command -v` / `command -V` lookup
+        if exe == "command":
+            return len(args) >= 2 and args[0] in {"-v", "-V"}
+
+        # Extra user-configured allowed prefixes (token-boundary exact match)
+        joined = " ".join(toks)
+        for prefix in self._cfg.greenlist.extra_allowed_prefixes:
+            p = prefix.strip()
+            if p and (joined == p or joined.startswith(p + " ")):
+                return True
+
+        # 1. Pure read-only simple commands
+        if exe in self._simple_set:
+            return True
+
+        # 2. Strictly read-only `find` (explicitly controlled by config.greenlist.allow_readonly_find)
+        if exe == "find" and self._cfg.greenlist.allow_readonly_find:
+            unsafe_find = {
+                "-delete",
+                "-exec",
+                "-execdir",
+                "-ok",
+                "-okdir",
+                "-fls",
+                "-fprint",
+                "-fprint0",
+                "-fprintf",
+            }
+            return not any(t in unsafe_find for t in args)
+
+        # 3. Safe git read-only subcommands
+        if exe == "git":
+            subcmd, sub_args, config_overrides, _ = _parse_git_invocation(toks)
+            if config_overrides or subcmd not in self._safe_git_set:
+                return False
+            if subcmd == "branch":
+                unsafe = {"-d", "-D", "-m", "-M", "-c", "-C", "-f", "--force", "--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream"}
+                if any(t in unsafe for t in sub_args):
+                    return False
+                is_list_mode = any(t in {"-l", "--list", "-a", "--all", "-r", "--remotes", "--show-current"} for t in sub_args)
+                positionals = [t for t in sub_args if not t.startswith("-")]
+                if positionals and not is_list_mode:
+                    return False
+            elif subcmd == "tag":
+                if any(t in {"-d", "-a", "-s", "-f", "--delete", "--force"} for t in sub_args):
+                    return False
+                positionals = [t for t in sub_args if not t.startswith("-")]
+                if positionals and "-l" not in sub_args and "--list" not in sub_args:
+                    return False
+            elif subcmd == "remote":
+                # FIX Astra P0-4: only allow bare `git remote`, `-v`, `--verbose`, `get-url`, `show` (NO `update`!)
+                positionals = [t for t in sub_args if not t.startswith("-")]
+                if positionals and positionals[0] not in {"get-url", "show"}:
+                    return False
+            elif subcmd == "symbolic-ref":
+                positionals = [t for t in sub_args if not t.startswith("-")]
+                if len(positionals) > 1 or any(t in {"-d", "--delete"} for t in sub_args):
+                    return False
+            return True
+
+        # 4. Trusted workspace dev/test runners (ONLY inside trusted_workspace_roots & no mutating flags!)
+        eff_cwd = cmd.effective_cwd or default_cwd
+        if _is_inside_roots(eff_cwd, self._cfg.greenlist.trusted_workspace_roots):
+            first_arg = args[0] if args else ""
+            if (exe, "") in self._trusted_dev_pairs or (exe, first_arg) in self._trusted_dev_pairs:
+                if exe == "rg" and any(t == "--pre" or t.startswith("--pre=") for t in args):
+                    return False
+                if exe == "ruff" and any(t in {"--fix", "--unsafe-fixes", "--fix-only"} for t in args):
+                    return False
+                return True
+
+        return False
