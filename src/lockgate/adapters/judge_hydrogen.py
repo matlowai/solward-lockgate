@@ -1,4 +1,4 @@
-"""Stage 2 JudgePort adapters (v0.2.0 — Astra + Mythos hardened).
+"""Stage 2 JudgePort adapters (v0.5.0 — Astra + Mythos structurally hardened).
 
 Hardening:
   - Strict JSON schema validation: checks outer status/is_error, requires exact
@@ -69,7 +69,7 @@ def _build_classifier_prompt(
             "parsed_executables": exes,
             "output_redirects": redact_text(redirects),
             "parse_uncertainties": redact_text(uncertainties),
-            "stage1_note": law_note,
+            "stage1_note": redact_text(law_note),
             "last_user_input_reference_only": redact_text(context.last_user_input),
             "recent_turns_reference_only": redact_text(turns_block),
         },
@@ -86,7 +86,13 @@ def _build_classifier_prompt(
     )
 
 
-def parse_strict_judge_response(stdout_text: str, model_id: str, elapsed_ms: float) -> JudgeHypothesis:
+def parse_strict_judge_response(
+    stdout_text: str,
+    model_id: str,
+    elapsed_ms: float,
+    *,
+    expected_provider: str | None = None,
+) -> JudgeHypothesis:
     """Strictly validate outer CLI JSON envelope AND exact 3-key `structured_output` object."""
     def fail(err_code: str, msg: str) -> JudgeHypothesis:
         return JudgeHypothesis(
@@ -108,10 +114,14 @@ def parse_strict_judge_response(stdout_text: str, model_id: str, elapsed_ms: flo
     if not isinstance(outer, dict):
         return fail("invalid_envelope", "Judge outer JSON was not an object")
 
-    # FIX Astra P1-5: strict outer envelope validation!
-    # Reject ANY truthy is_error (including 1/"true"), non-success subtype, AND require explicit positive success envelope.
-    if outer.get("is_error"):
-        return fail("envelope_error", f"Judge CLI reported is_error={outer.get('is_error')!r}")
+    # FIX Astra P1-5: strict provider-aware outer envelope validation!
+    # Reject ANY truthy is_error, non-bool is_error (e.g. 0), error type, or non-success subtype.
+    if "is_error" in outer and not isinstance(outer["is_error"], bool):
+        return fail("envelope_error_type", f"Judge CLI reported non-bool is_error={outer.get('is_error')!r}")
+    if outer.get("is_error") is True:
+        return fail("envelope_error", "Judge CLI reported is_error=true")
+    if outer.get("type") == "error":
+        return fail("envelope_type_error", "Judge CLI reported type='error'")
     status = outer.get("status")
     if status is not None and status != "SUCCESS":
         return fail("envelope_status", f"Judge CLI reported non-SUCCESS status={status!r}")
@@ -119,9 +129,15 @@ def parse_strict_judge_response(stdout_text: str, model_id: str, elapsed_ms: flo
     if subtype is not None and subtype != "success":
         return fail("envelope_subtype", f"Judge CLI reported non-success subtype={subtype!r}")
 
-    is_agy_success = status == "SUCCESS"
+    is_agy_success = status == "SUCCESS" and outer.get("type") is None
     is_claude_success = outer.get("type") == "result" and subtype == "success" and outer.get("is_error") is False
-    if not (is_agy_success or is_claude_success):
+    if expected_provider == "claude_cli":
+        if not is_claude_success:
+            return fail("missing_claude_success_envelope", "Claude CLI response lacked type=result, subtype=success, is_error=false")
+    elif expected_provider == "agy_cli":
+        if not is_agy_success:
+            return fail("missing_agy_success_envelope", "Agy CLI response lacked status=SUCCESS envelope")
+    elif not (is_agy_success or is_claude_success):
         return fail("missing_success_envelope", "Judge outer JSON lacked verified success status/subtype envelope")
 
     payload = outer.get("structured_output")
@@ -331,7 +347,7 @@ class AgyHydrogenJudgeAdapter:
                 latency_ms=elapsed,
                 error=f"exit_{rc}",
             )
-        return parse_strict_judge_response(out, self.model_id, elapsed)
+        return parse_strict_judge_response(out, self.model_id, elapsed, expected_provider="agy_cli")
 
 
 class ClaudeCliJudgeAdapter:
@@ -437,7 +453,7 @@ class ClaudeCliJudgeAdapter:
                 latency_ms=elapsed,
                 error=f"exit_{rc}",
             )
-        return parse_strict_judge_response(out, self.model_id, elapsed)
+        return parse_strict_judge_response(out, self.model_id, elapsed, expected_provider="claude_cli")
 
 
 class FailAskJudgeAdapter:

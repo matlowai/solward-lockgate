@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solward-lockgate"
-version = "0.4.0"
+version = "0.5.0"
 description = "Composable, contract-driven PreToolUse security & approval gate for AI coding agents (agy, Claude Code, pi, Codex)."
 readme = "README.md"
 requires-python = ">=3.11"

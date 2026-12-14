@@ -1,4 +1,4 @@
-"""CLI entrypoint for Solward Lockgate (`lockgate`) — v0.2.0 Astra + Mythos hardened.
+"""CLI entrypoint for Solward Lockgate (`lockgate`) — v0.5.0 Astra + Mythos structurally hardened.
 
 Key guarantees:
   - Outer `BaseException` wrapper in `main()` guarantees `lockgate hook` ALWAYS emits valid
@@ -77,12 +77,31 @@ def _build_check_controls() -> tuple[tuple[str, DecisionKind, set[Provenance], s
         ("grep -f.env.review sample.txt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-command-arg", default_cwd),
         ("grep -r -e MARK", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", home),
         ("echo $((1 + \"$(rm -rf ./src)\"))", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
+        ("echo $((1 + ${ rm -rf ./src; }))", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
+        ("echo $\"$((1 + ${ rm -rf ./src; }))\"", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
+        ("[[ 'a[$(rm -rf ./src)]' -eq 0 ]]; ls", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
+        ("[[ -v 'a[$(rm -rf ./src)]' ]]", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
+        ("{ cd ~; cat .ssh/id_ed25519; } | cat", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-command-arg", default_cwd),
+        ("for i in 1 2; do cat .ssh/id_ed25519; cd ~; done", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-command-arg", default_cwd),
+        ("cat ~+/.ssh/id_ed25519", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-command-arg", home),
+        ("cd ~; cd /tmp; cat ~-/.ssh/id_ed25519", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-command-arg", default_cwd),
+        ("grep -re MARK", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", home),
+        ("grep -rf patterns", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", home),
+        ("grep -r --color BEGIN " + home, DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
+        ("grep --recurs BEGIN " + home, DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
+        ("grep -d recurse BEGIN " + home, DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
+        ("diff -r --unified " + home + " /var/empty", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
+        ("git diff --no-index " + home + " /var/empty", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
         ("rm -rf ./src && python3 -c '('", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
+        ("rm -rf ./src " + " ".join(["x"] * 2060), DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive", default_cwd),
         ("git clean -fde notes", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:git-clean-force", default_cwd),
         ("git branch -M a b", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:branch-force", default_cwd),
+        ("git branch -d old", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:branch-force", default_cwd),
+        ("git branch --move a b", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:branch-force", default_cwd),
         ("git symbolic-ref HEAD refs/heads/other", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:symbolic-ref-mutate", default_cwd),
         ("ruff check --output-file /mnt/work/AI/solward-lockgate/report.txt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", default_cwd),
         ("python3 -c \"open('/mnt/work/AI/solward-lockgate/report.txt', 'w')\"", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", default_cwd),
+        ("python3 -c \"from pathlib import Path; Path('/mnt/work/AI/solward-lockgate/report.txt').open('w')\"", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:write-protected", default_cwd),
         ("HOME=/mnt/vault; cat ~/keys.txt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "env:dangerous-home", default_cwd),
         ("grep -r BEGIN /home", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
         ("grep -r '' /mnt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan", default_cwd),
@@ -477,9 +496,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
         _atomic_write_0600(dest, raw.decode("utf-8"))
         print(f"Wrote default policy contract (0600) to {dest}")
 
-    # FIX Astra P0-E + packaging: wrap worker in independent POSIX /bin/sh fail-closed supervisor
-    # AND shell-quote every filesystem path (handles spaces safely!).
-    supervisor_path = Path(__file__).resolve().parent / "lockgate-hook-supervisor.sh"
+    # FIX Astra P0-E + Mythos: copy independent POSIX /bin/sh supervisor OUTSIDE the venv into
+    # the protected policy directory (0700) so recreating/upgrading the venv cannot break `/bin/sh`!
+    packaged_sup = Path(__file__).resolve().parent / "lockgate-hook-supervisor.sh"
+    installed_sup = dest.parent / "lockgate-hook-supervisor.sh"
+    _atomic_write_0600(installed_sup, packaged_sup.read_text(encoding="utf-8"))
+    os.chmod(installed_sup, 0o700)
+
     lockgate_bin = shutil.which("lockgate")
     if lockgate_bin:
         worker_argv = [lockgate_bin, "hook", "--host", "agy", "--policy", str(dest)]
@@ -488,7 +511,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         py_inline = f"import sys; sys.path.insert(0, {src_root!r}); from lockgate.cli import main; raise SystemExit(main())"
         worker_argv = [sys.executable, "-I", "-c", py_inline, "hook", "--host", "agy", "--policy", str(dest)]
 
-    full_argv = ["/bin/sh", str(supervisor_path), "agy", *worker_argv]
+    full_argv = ["/bin/sh", str(installed_sup), "agy", *worker_argv]
     hook_cmd = shlex.join(full_argv)
 
     snippet = {
@@ -525,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exp = sub.add_parser("explain", help="Trace how Lockgate evaluates a shell command")
     p_exp.add_argument("command", help="Shell command string to inspect")
-    p_exp.add_argument("--cwd", default="", help="Working directory context")
+    p_exp.add_argument("--cwd", default=None, help="Working directory context (defaults to current directory)")
     p_exp.add_argument("--policy", default=None)
     p_exp.add_argument("--live-judge", action="store_true", help="Invoke configured Stage 2 judge on UNDECIDED")
     p_exp.add_argument("--shadow", action="store_true", help="Also run shadow judge offline for comparison")

@@ -1,4 +1,4 @@
-"""JSONL history harvester, deterministic policy replay bench, and safe suggestion loop (v0.2.0).
+"""JSONL history harvester, deterministic policy replay bench, and safe suggestion loop (v0.5.0).
 
 Fixes from Astra + Mythos review:
   - Extracts Codex `exec_command` (JSON-encoded `arguments`), Pi `toolCall.arguments`, and nested `agy` `args.Cwd`
@@ -26,13 +26,13 @@ _NEVER_SUGGEST_EXES = frozenset(
     {
         "rm", "mv", "cp", "rsync", "dd", "shred", "chmod", "chown", "ln", "mkdir", "rmdir", "install", "tee",
         "sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "eval", "exec", "sudo", "env", "xargs", "find",
-        "python", "python3", "pytest", "unittest", "tox", "nox", "node", "bun", "deno", "perl", "ruby", "php", "lua",
+        "python", "python3", "pypy", "pypy3", "pytest", "py.test", "unittest", "tox", "nox", "node", "nodejs", "bun", "deno", "perl", "ruby", "php", "lua",
         "make", "just", "cmake", "ninja", "cargo", "go", "rustc", "gcc", "clang", "cc",
         "curl", "wget", "ssh", "scp", "sftp", "nc", "ncat", "docker", "podman", "kubectl", "terraform",
-        "uv", "uvx", "npm", "pnpm", "yarn", "npx", "pip", "pip3", "pipx", "git", "sed", "awk", "tar", "sqlite3", "duckdb",
+        "uv", "uvx", "npm", "pnpm", "yarn", "npx", "pip", "pip3", "pipx", "poetry", "pdm", "hatch", "rye", "git", "sed", "awk", "tar", "sqlite3", "duckdb",
     }
 )
-_VERSIONED_INTERP_RE = re.compile(r"^(python|node|ruby|perl|php|lua|gcc|clang|pytest)\d*(\.\d+)*$")
+_VERSIONED_INTERP_RE = re.compile(r"^(python|pypy|node|nodejs|ruby|perl|php|lua|gcc|clang|pytest|py\.test)\d*(\.\d+)*$")
 
 
 def _is_unsafe_suggest_exe(raw_exe: str) -> bool:
@@ -312,7 +312,7 @@ def replay_receipts(
             # (offline fallback), that is NOT a policy change!
             if old_prov == Provenance.LLM_HYPOTHESIS.value and new_dec.provenance == Provenance.OFFLINE_POLICY:
                 historical_llm_unchanged += 1
-            elif old_prov == Provenance.SCOPED_GRANT.value and new_dec.provenance == Provenance.HARD_LAW:
+            elif old_prov == Provenance.SCOPED_GRANT.value and new_dec.provenance == Provenance.HARD_LAW and new_dec.decision == DecisionKind.FORCE_ASK:
                 historical_grant_diffs += 1
             elif new_dec.decision.value != old_decision or new_dec.deciding_node != old_node:
                 changed.append(

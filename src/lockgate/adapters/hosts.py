@@ -1,4 +1,4 @@
-"""HostPort adapters for Antigravity (`agy`), Claude Code, and `pi` (v0.2.0 hardened).
+"""HostPort adapters for Antigravity (`agy`), Claude Code, and `pi` (v0.5.0 structurally hardened).
 
 Fixes:
   - Prefer command's own `args.Cwd` over session `cwd` (Mythos F6)
@@ -10,6 +10,7 @@ Fixes:
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 from lockgate.types import ActionKind, DecisionKind, FinalDecision, ToolAction
@@ -35,12 +36,14 @@ _PI_FILE_TOOLS = frozenset({"read", "write", "edit", "grep", "find", "ls"})
 _PI_PATH_REQUIRED_TOOLS = frozenset({"read", "write", "edit"})
 
 def _extract_cwd(args: dict[str, Any], payload: dict[str, Any], *, arg_key: str) -> tuple[str, str | None]:
-    """Validate cwd strictly as str when provided (rejects int/list/dict — fixes Astra P1 host validation!)."""
+    """Validate cwd strictly as an absolute path str when provided (Astra P1 + Mythos N7!)."""
     for src_name, val in ((arg_key, args.get(arg_key)), ("cwd", payload.get("cwd"))):
         if val is None or val == "":
             continue
         if not isinstance(val, str):
             return "", f"Field '{src_name}' must be str, got {type(val).__name__}"
+        if not os.path.isabs(os.path.expanduser(val)):
+            return "", f"Field '{src_name}' must be an absolute path, got {val!r}"
         return val, None
     return "", None
 
@@ -121,6 +124,19 @@ class AgyHostAdapter:
                     conversation_id=conv_id,
                     root_conversation_id=root_conv_id,
                     schema_error="run_command missing valid string CommandLine",
+                    raw_args=args,
+                )
+            if not cwd:
+                return ToolAction(
+                    host=self.host_name,
+                    tool_name=tool_name,
+                    kind=ActionKind.SHELL_COMMAND,
+                    command_line=cmd_val,
+                    cwd="",
+                    workspace_paths=workspaces,
+                    conversation_id=conv_id,
+                    root_conversation_id=root_conv_id,
+                    schema_error="run_command missing required absolute cwd (Mythos N7)",
                     raw_args=args,
                 )
             return ToolAction(
@@ -251,6 +267,18 @@ class ClaudeCodeHostAdapter:
                     conversation_id=conv_id,
                     root_conversation_id=root_conv_id,
                     schema_error=f"{tool_name} missing valid string command",
+                    raw_args=args,
+                )
+            if not cwd:
+                return ToolAction(
+                    host=self.host_name,
+                    tool_name=tool_name,
+                    kind=ActionKind.SHELL_COMMAND,
+                    command_line=cmd_val,
+                    cwd="",
+                    conversation_id=conv_id,
+                    root_conversation_id=root_conv_id,
+                    schema_error=f"{tool_name} missing required absolute cwd (Mythos N7)",
                     raw_args=args,
                 )
             return ToolAction(

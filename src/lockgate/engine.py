@@ -1,4 +1,4 @@
-"""Pure Lockgate pipeline orchestrator (v0.2.0 — Astra + Mythos hardened).
+"""Pure Lockgate pipeline orchestrator (v0.5.0 — Astra + Mythos structurally hardened).
 
 ARCHITECTURE RULE (enforced by tests/test_negative_controls.py):
   This module may import ONLY `lockgate.types`, `lockgate.ports`, and `lockgate.config`.
@@ -92,20 +92,22 @@ def _match_scoped_grant(
         if not scope_ok:
             continue
 
-        # FIX Astra P0-F + Mythos B8: match against FULL atomic command tokens (NOT truncated matched_command),
-        # and prevent argument/refspec laundering (e.g. appending `main` to a narrow feature-branch push grant)!
+        # FIX Astra P0-F + Mythos: match against FULL atomic command tokens, forbid ANY env prefix
+        # (`GIT_DIR=...`, `GIT_SEQUENCE_EDITOR=...`), forbid `--exec`/`-x`, and require EXACT token
+        # match for git push/branch/tag/ref grants (no `--tags`, `--repo=...`, or extra refspecs)!
         if violated_cmd is not None:
-            # Never discharge a command containing dynamic shell/glob tokens
+            if violated_cmd.env_assignments:
+                continue
             if any("$" in rw or "`" in rw for rw in violated_cmd.raw_words):
+                continue
+            if any(t in {"--exec", "-x"} or t.startswith(("--exec=", "-x")) for t in violated_cmd.tokens[1:]):
                 continue
             full_cmd_str = " ".join(violated_cmd.tokens)
             if not _token_prefix_matches(full_cmd_str, g.command_prefix):
                 continue
-            grant_toks = g.command_prefix.strip().split()
-            extra_toks = list(violated_cmd.tokens[len(grant_toks) :])
-            # For git push / branch / tag / ref mutations, forbid ANY extra positional targets/refspecs!
+            grant_toks = tuple(g.command_prefix.strip().split())
             if violation.rule_id.startswith(("git:push-", "git:branch-", "git:tag-", "git:update-ref", "git:symbolic-ref")):
-                if any(not t.startswith("-") for t in extra_toks):
+                if tuple(violated_cmd.tokens) != grant_toks:
                     continue
         else:
             if not violation.matched_command:

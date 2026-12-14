@@ -118,7 +118,16 @@ def _law_outcome(action_str: str) -> LawOutcome:
 
 
 def _join_raw_path(raw: str, cwd: str) -> str:
-    """Join raw path with cwd WITHOUT collapsing `..` before symlink resolution (fixes Astra P0-C)."""
+    """Join raw path with cwd WITHOUT collapsing `..` before symlink resolution (Astra P0-C + Mythos N4)."""
+    # Expand Bash `~+` (PWD) and `~-` (OLDPWD, resolved across all_possible_cwds by caller)
+    if raw == "~+" or raw.startswith("~/") is False and raw.startswith("~+/"):
+        rest = raw[3:] if raw.startswith("~+/") else ""
+        if cwd:
+            return os.path.join(os.path.expanduser(cwd), rest) if rest else os.path.expanduser(cwd)
+    elif raw == "~-" or raw.startswith("~-/"):
+        rest = raw[3:] if raw.startswith("~-/") else ""
+        if cwd:
+            return os.path.join(os.path.expanduser(cwd), rest) if rest else os.path.expanduser(cwd)
     expanded = os.path.expanduser(raw)
     if not os.path.isabs(expanded) and cwd:
         return os.path.join(os.path.expanduser(cwd), expanded)
@@ -431,18 +440,20 @@ class DeterministicLawEngine:
         moves_into_tmp = self._command_stages_into_tmp(fact)
 
         # 3d. Inspect ALL atomic commands (collecting ALL violations per command, NEVER early-returning!)
+        all_cwds = tuple(dict.fromkeys(c for c in (*fact.all_possible_cwds, action.cwd) if c)) or ("",)
         violated_cmd_indices: set[int] = set()
         for idx, cmd in enumerate(fact.commands):
-            cmd_viols = self._check_command_laws(cmd, action.cwd, moves_into_tmp=moves_into_tmp, cmd_index=idx)
+            cmd_viols = self._check_command_laws(cmd, action.cwd, all_cwds=all_cwds, moves_into_tmp=moves_into_tmp, cmd_index=idx)
             if cmd_viols:
                 violated_cmd_indices.add(idx)
                 violations.extend(cmd_viols)
 
-        # 3e. Inspect ALL PathAccessFacts against ALL possible_cwds (initial + intermediate + final; fixes Astra P0-B!)
+        # 3e. Inspect ALL PathAccessFacts against ALL possible_cwds across the whole command
+        #     (closes Astra P0-B + Mythos N2 `{ cd ~; cat ...; } | cat` & N3 `for ...; do cat ...; cd ~; done`!)
         for pa in fact.path_accesses:
             if pa.access_kind == "arg" and pa.command_exe in _TEXT_ONLY_COMMANDS:
                 continue
-            cwds_to_check = tuple(dict.fromkeys(c for c in (*pa.possible_cwds, pa.effective_cwd, action.cwd) if c)) or ("",)
+            cwds_to_check = tuple(dict.fromkeys(c for c in (*all_cwds, *pa.possible_cwds, pa.effective_cwd, action.cwd) if c)) or ("",)
             hit = None
             for check_cwd in cwds_to_check:
                 hit = _matches_sensitive_path(
@@ -561,9 +572,36 @@ class DeterministicLawEngine:
                 matched_command=top.matched_command,
             )
 
-        # 4. Stage 1b: Tight audited greenlist (ONLY when 100% statically clean & not BypassSandbox!)
+        # 4. Stage 1b: Tight audited greenlist — STRUCTURAL GUARANTEES (Astra P0-A..D + Mythos N1..N7):
+        #    - NEVER greenlist when BypassSandbox is set
+        #    - NEVER greenlist when cwd is missing or non-absolute (Mythos N7)
+        #    - NEVER greenlist compound constructs (`for`, `if`, `{ ...; }`, `( ... )`, `[[ ]]`, `(( ))`)
+        #    - NEVER greenlist command lines containing `cd`/`pushd`/`popd` (Mythos N2/N3)
+        #    - NEVER greenlist raw text containing shell expansion/substitution triggers (`$(`, `` ` ``, `${`, `$((`, `<(`, `>(`, `[[`)
+        #    - NEVER greenlist any command whose arguments include an ancestor of a sensitive path (Mythos N5/N6)
+        has_valid_abs_cwd = bool(action.cwd) and os.path.isabs(os.path.expanduser(action.cwd))
+        has_cd_cmd = any(c.executable in {"cd", "pushd", "popd"} for c in fact.commands)
+        has_raw_expansion_syntax = any(tok in fact.raw_command for tok in ("$(", "`", "${", "$((", "<(", ">(", "[["))
+        has_ancestor_arg = False
+        if has_valid_abs_cwd and not fact.has_compound_construct and not has_cd_cmd:
+            for cmd in fact.commands:
+                if cmd.executable in _TEXT_ONLY_COMMANDS:
+                    continue
+                for arg in cmd.tokens[1:]:
+                    if not arg.startswith("-"):
+                        if _is_ancestor_of_sensitive(arg, self._cfg.laws.sensitive_paths, action.cwd, resolve_fs=self._resolve_fs):
+                            has_ancestor_arg = True
+                            break
+                if has_ancestor_arg:
+                    break
+
         if (
             not action.bypass_sandbox
+            and has_valid_abs_cwd
+            and not fact.has_compound_construct
+            and not has_cd_cmd
+            and not has_raw_expansion_syntax
+            and not has_ancestor_arg
             and not fact.uncertainties
             and not fact.output_redirects
             and not fact.python_scripts
@@ -713,6 +751,7 @@ class DeterministicLawEngine:
         cmd: ParsedCommand,
         default_cwd: str,
         *,
+        all_cwds: tuple[str, ...] = (),
         moves_into_tmp: bool,
         cmd_index: int,
     ) -> list[LawViolation]:
@@ -803,35 +842,53 @@ class DeterministicLawEngine:
                     )
                 )
 
-        # Catch recursive/broad grep/rg/find/diff scanning ANY ancestor of a sensitive path
-        # (absolute, `~`, relative `.`/`..`, OR implicit cwd when run with no explicit path — Mythos #2 + Astra P0-B!).
-        if exe in {"grep", "egrep", "fgrep", "rg", "find", "diff"}:
-            cwds_to_check = tuple(dict.fromkeys(c for c in (*cmd.possible_cwds, cmd.effective_cwd, default_cwd) if c)) or ("",)
-            is_recursive_grep = exe in {"grep", "egrep", "fgrep"} and any(
-                t in {"--recursive", "--dereference-recursive"}
-                or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
-                for t in args
-            )
+        # Catch recursive/broad grep/rg/find/diff AND `git diff --no-index` scanning ANY ancestor of a sensitive path
+        # (Mythos N5 + N6 + Astra P0-B: handle `--recurs*`, `-d recurse`, `-re`/`-rf` combined flags, and NEVER skip paths after boolean flags!).
+        is_git_diff_noindex = False
+        git_diff_args: tuple[str, ...] = ()
+        if exe == "git":
+            g_sub, g_args, _, _ = _parse_git_invocation(toks)
+            if g_sub == "diff" and "--no-index" in g_args:
+                is_git_diff_noindex = True
+                git_diff_args = g_args
+
+        if exe in {"grep", "egrep", "fgrep", "rg", "find", "diff"} or is_git_diff_noindex:
+            cwds_to_check = tuple(dict.fromkeys(c for c in (*all_cwds, *cmd.possible_cwds, cmd.effective_cwd, default_cwd) if c)) or ("",)
+            is_recursive_grep = False
+            if exe in {"grep", "egrep", "fgrep"}:
+                for i_t, t in enumerate(args):
+                    if (
+                        _matches_long_prefix(t, "--recursive", 4)
+                        or _matches_long_prefix(t, "--dereference-recursive", 5)
+                        or t in {"--directories=recurse", "-drecurse"}
+                        or (t in {"-d", "--directories"} and i_t + 1 < len(args) and args[i_t + 1] == "recurse")
+                        or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
+                    ):
+                        is_recursive_grep = True
+                        break
             is_recursive_diff = exe == "diff" and any(
-                t == "--recursive" or (t.startswith("-") and not t.startswith("--") and "r" in t[1:])
+                _matches_long_prefix(t, "--recursive", 4) or (t.startswith("-") and not t.startswith("--") and "r" in t[1:])
                 for t in args
             )
-            scans_dirs = exe in {"rg", "find"} or is_recursive_grep or is_recursive_diff
+            scans_dirs = exe in {"rg", "find"} or is_recursive_grep or is_recursive_diff or is_git_diff_noindex
             if scans_dirs:
-                # Properly skip option-arguments (e.g. `grep -r -e MARK` -> `MARK` is a pattern, NOT a search path!).
-                grep_opts_with_arg = {
-                    "-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "-d", "-D",
+                scan_args = git_diff_args if is_git_diff_noindex else args
+                # Only flags that ALWAYS require a separate next token (NEVER boolean/optional-arg flags like `--color`, `-T`, `--unified`!).
+                grep_req_arg = {
+                    "-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "-d", "-D",
                     "--regexp", "--file", "--max-count", "--after-context", "--before-context",
                     "--context", "--glob", "--iglob", "--type", "--type-not", "--include",
-                    "--exclude", "--exclude-dir", "--exclude-from", "--label", "--color",
+                    "--exclude", "--exclude-dir", "--exclude-from", "--label",
                     "--binary-files", "--devices", "--directories", "--max-depth",
                 }
+                grep_short_req_arg = frozenset("efmABCgtTdD")
+                diff_req_arg = {"-I", "-S", "-U", "-C", "-F", "-L", "-x", "-X", "--exclude", "--exclude-from", "--starting-file", "--label"}
                 positionals: list[str] = []
                 has_explicit_pat = False
                 i_arg = 0
                 after_dd = False
-                while i_arg < len(args):
-                    a = args[i_arg]
+                while i_arg < len(scan_args):
+                    a = scan_args[i_arg]
                     if not after_dd and a == "--":
                         after_dd = True
                         i_arg += 1
@@ -841,10 +898,17 @@ class DeterministicLawEngine:
                             has_explicit_pat = True
                         elif not a.startswith("--") and len(a) > 2 and any(c in a[1:] for c in ("e", "f")):
                             has_explicit_pat = True
-                        if exe in {"grep", "egrep", "fgrep", "rg"} and a in grep_opts_with_arg:
-                            i_arg += 2
-                            continue
-                        if exe == "diff" and a in {"-I", "-S", "-U", "-C", "-F", "-L", "-x", "-X", "--exclude", "--exclude-from", "--starting-file", "--label", "--unified", "--context"}:
+                        if exe in {"grep", "egrep", "fgrep", "rg"}:
+                            if a in grep_req_arg:
+                                i_arg += 2
+                                continue
+                            # Combined short flags ending in an arg-taking char (`grep -re MARK`, `grep -rf patterns`)!
+                            if not a.startswith("--") and len(a) > 2 and a[-1] in ("e", "f", "m", "A", "B", "C", "g", "d", "D"):
+                                # Make sure an earlier char didn't already consume the rest of `a` (e.g. `-f.env`)
+                                if not any(c in ("e", "f") for c in a[1:-1]):
+                                    i_arg += 2
+                                    continue
+                        if exe == "diff" and a in diff_req_arg:
                             i_arg += 2
                             continue
                         i_arg += 1
@@ -1166,9 +1230,12 @@ class DeterministicLawEngine:
         elif subcmd == "branch":
             for t in pre_dd:
                 if (
-                    t in {"-D", "-M", "-C", "-f", "--force", "--unset-upstream"}
+                    t in {"-D", "-d", "-M", "-m", "-C", "-c", "-f", "--force", "--delete", "--move", "--copy", "--unset-upstream"}
                     or _matches_long_prefix(t, "--force", 5)
-                    or (t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("D", "M", "C", "f")))
+                    or _matches_long_prefix(t, "--delete", 5)
+                    or _matches_long_prefix(t, "--move", 5)
+                    or _matches_long_prefix(t, "--copy", 5)
+                    or (t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("D", "d", "M", "m", "C", "c", "f")))
                 ):
                     out.append(
                         LawViolation(
@@ -1497,23 +1564,41 @@ class DeterministicLawEngine:
             ):
                 return False
             if exe == "file":
-                # `file -C` compiles/writes `.mgc` files; `-m` loads custom magic files
+                # Strict read-only flag allowlist eliminates `-C`, `--compil`, `-m`, `-f` forever!
+                safe_file_long = {"--brief", "--mime", "--mime-type", "--mime-encoding", "--dereference", "--no-dereference", "--uncompress", "--keep-going", "--no-pad"}
+                safe_file_short = set("biLhzkN")
+                after_dd = False
                 for t in args:
-                    if t in {"-C", "--compile", "-m", "--magic-file", "-f", "--files-from"} or t.startswith(
-                        ("--magic-file=", "--files-from=")
-                    ):
-                        return False
-                    if t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("C", "m", "f")):
-                        return False
+                    if not after_dd and t == "--":
+                        after_dd = True
+                        continue
+                    if not after_dd and t.startswith("--"):
+                        if t not in safe_file_long:
+                            return False
+                    elif not after_dd and t.startswith("-") and len(t) > 1:
+                        if not set(t[1:]).issubset(safe_file_short):
+                            return False
             if exe == "hostname":
                 # Any positional arg or `-F`/`--file` attempts to SET the system hostname!
                 safe_hostname_flags = {"-s", "-f", "-i", "-I", "-d", "-A", "-a", "--short", "--fqdn", "--ip-address", "--all-ip-addresses", "--domain", "--all-fqdns", "--alias"}
                 if any(t not in safe_hostname_flags for t in args):
                     return False
             if exe == "date":
-                for t in args:
-                    if t in {"-s", "--set"} or t.startswith(("--set=", "-s")):
-                        return False
+                # FIX Astra P0-D + Mythos: strict read-only allowlist! Rejects `date 010100002026` & `date --se ...`!
+                safe_date_flags = {"-u", "--utc", "--universal", "-R", "--rfc-email", "--rfc-2822", "-I", "--iso-8601"}
+                safe_date_prefixes = ("-I", "--iso-8601=", "--rfc-3339=", "--date=")
+                i_d = 0
+                while i_d < len(args):
+                    t = args[i_d]
+                    if t in {"-d", "--date"}:
+                        if i_d + 1 >= len(args):
+                            return False
+                        i_d += 2
+                        continue
+                    if t in safe_date_flags or t.startswith(safe_date_prefixes) or t.startswith("+"):
+                        i_d += 1
+                        continue
+                    return False
             if exe == "jq":
                 for t in args:
                     if t in {"-f", "--from-file", "-L", "--rawfile", "--slurpfile"} or t.startswith(
@@ -1553,9 +1638,9 @@ class DeterministicLawEngine:
                 for gf in global_flags
             ):
                 return False
-            # Reject external-diff/textconv/output/exec flags across ALL greenlisted git subcommands!
+            # Reject external-diff/textconv/output/exec/no-index flags across ALL greenlisted git subcommands!
             if any(
-                t in {"--ext-diff", "--textconv", "--output", "--exec", "--upload-pack"}
+                t in {"--ext-diff", "--textconv", "--output", "--exec", "--upload-pack", "--no-index"}
                 or t.startswith(("--output=", "--exec=", "--upload-pack="))
                 for t in sub_args
             ):

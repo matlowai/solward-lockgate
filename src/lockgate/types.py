@@ -136,6 +136,8 @@ class ParseFact:
     output_redirects: tuple[tuple[str, str], ...] = ()
     input_redirects: tuple[tuple[str, str], ...] = ()
     env_assignments: tuple[tuple[str, str], ...] = ()
+    all_possible_cwds: tuple[str, ...] = ()
+    has_compound_construct: bool = False
     parse_error: str | None = None
 
 

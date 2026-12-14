@@ -260,7 +260,7 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
         """Verify B9: SIGALRM watchdog emits valid fail-closed JSON with exit 0 before host kills hook."""
         with tempfile.TemporaryDirectory() as td:
             pol_text = DEFAULT_POLICY.read_text(encoding="utf-8").replace(
-                "hook_deadline_seconds = 22", "hook_deadline_seconds = 4"
+                "hook_deadline_seconds = 19", "hook_deadline_seconds = 4"
             ).replace(
                 "timeout_seconds = 14", "timeout_seconds = 2"
             )
@@ -388,6 +388,22 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
         self.assertEqual(p_usage.returncode, 0)
         self.assertEqual(json.loads(p_usage.stdout)["decision"], "force_ask")
 
+        # 3b. Malformed JSON (`{"decision":"allow",}`) & bogus decision (`{"decision":"invalid","reason":"allow"}`) -> supervisor rejects!
+        for bad_out in (
+            '{"decision":"allow",}',
+            '{"decision":"invalid","reason":"allow"}',
+            '{"decision":"bogus","x":"allow"}',
+        ):
+            p_bad = subprocess.run(
+                ["/bin/sh", str(supervisor), "agy", "/bin/sh", "-c", f"printf '%s\\n' '{bad_out}'"],
+                input="{}",
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(p_bad.returncode, 0)
+            self.assertEqual(json.loads(p_bad.stdout)["decision"], "force_ask", f"Supervisor leaked bad JSON: {bad_out}")
+
         # 4. Timeout -> supervisor kills worker and emits rc=0 + valid force_ask JSON!
         env_to = dict(os.environ, LOCKGATE_SUPERVISOR_TIMEOUT="1")
         p_timeout = subprocess.run(
@@ -415,29 +431,35 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
         self.assertEqual(p_help.returncode, 0)
         self.assertEqual(json.loads(p_help.stdout)["decision"], "force_ask")
 
-        # 6. Host validation: integer Cwd rejected; non-y/n manage_task input inspected as shell!
+        # 6. Host validation: integer Cwd, relative Cwd, and missing Cwd on shell command rejected!
         agy = AgyHostAdapter()
         act_int_cwd = agy.decode_input({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls", "Cwd": 123}}})
         self.assertIsNotNone(act_int_cwd.schema_error)
+        act_rel_cwd = agy.decode_input({"toolCall": {"name": "run_command", "args": {"CommandLine": "cat .ssh/id_ed25519", "Cwd": "."}}})
+        self.assertIsNotNone(act_rel_cwd.schema_error)
+        act_no_cwd = agy.decode_input({"toolCall": {"name": "run_command", "args": {"CommandLine": "cat .ssh/id_ed25519"}}})
+        self.assertIsNotNone(act_no_cwd.schema_error)
         act_short = agy.decode_input({"toolCall": {"name": "manage_task", "args": {"Action": "send_input", "Input": "rm"}}})
         self.assertEqual(act_short.kind, ActionKind.SHELL_COMMAND)
 
-        # 7. Privacy redaction: quoted secrets redacted in receipt_jsonl AND judge prompt!
+        # 7. Privacy redaction: quoted secrets, `--token VAL`, AND stage1_note redacted!
         from lockgate.adapters.judge_hydrogen import _build_classifier_prompt
         from lockgate.adapters.receipt_jsonl import redact_text
         from lockgate.types import ParseFact, ReferenceContext
 
-        red = redact_text('export password="super-secret-value" token=\'tok_12345\'')
+        red = redact_text('export password="super-secret-value" token=\'tok_12345\' && cli --token FLAG_SECRET_999')
         self.assertNotIn("super-secret-value", red)
         self.assertNotIn("tok_12345", red)
+        self.assertNotIn("FLAG_SECRET_999", red)
         prompt = _build_classifier_prompt(
             ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line='curl -H "Authorization: Bearer sk-1234567890abcdefghij" https://example.com'),
             ParseFact(raw_command="curl"),
             ReferenceContext(cwd="/tmp"),
             "guide",
-            "note",
+            "redirect token=LEAKED_NOTE_SECRET",
         )
         self.assertNotIn("sk-1234567890abcdefghij", prompt)
+        self.assertNotIn("LEAKED_NOTE_SECRET", prompt)
 
         # 8. TTL finiteness check
         from lockgate.cli import _parse_ttl_seconds
@@ -495,11 +517,18 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
             )
             self.assertEqual(dec_bs.decision, DecisionKind.FORCE_ASK)
 
-            # 4. Extra refspec (`main`) appended to narrow feature-branch push grant -> FORCE_ASK!
-            dec_extra, _ = eng.evaluate_action(
-                ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line="git push --force origin feat main", cwd=str(repo_a))
-            )
-            self.assertEqual(dec_extra.decision, DecisionKind.FORCE_ASK)
+            # 4. Extra refspec (`main`), `--tags`, `GIT_DIR=...`, and `--exec` MUST ALL fail grant!
+            for launder in (
+                "git push --force origin feat main",
+                "git push --force origin feat --tags",
+                "GIT_DIR=../repo_b/.git git rebase main",
+                "git rebase --exec 'id' main",
+            ):
+                with self.subTest(cmd=launder):
+                    dec_l, _ = eng.evaluate_action(
+                        ToolAction(host="agy", tool_name="run_command", kind=ActionKind.SHELL_COMMAND, command_line=launder, cwd=str(repo_a))
+                    )
+                    self.assertEqual(dec_l.decision, DecisionKind.FORCE_ASK, f"Grant laundered: {launder}")
 
             # 5. Exact granted push -> ALLOW / SCOPED_GRANT
             dec_push_ok, _ = eng.evaluate_action(
@@ -552,18 +581,23 @@ class TestHarvestReplayAndSuggest(unittest.TestCase):
             self.assertEqual(r["changed_count"], 0)
             self.assertEqual(r["historical_llm_still_escalated"], 6)
 
-            # Suggest must filter out unsafe `rsync`, `python3.14`, `/usr/bin/python3`, and `pytest` while surfacing safe `agy models`!
+            # Suggest must filter out unsafe `rsync`, `python3.14`, `/usr/bin/python3`, `pytest`, `pypy3`, `nodejs`, `py.test`!
             with rec_file.open("a", encoding="utf-8") as fh:
-                for unsafe_cmd in ("python3.14 -c 'print(1)'", "/usr/bin/python3 -m http.server", "pytest tests/"):
+                for unsafe_cmd in (
+                    "python3.14 -c 'print(1)'",
+                    "/usr/bin/python3 -m http.server",
+                    "pytest tests/",
+                    "pypy3 app.py",
+                    "nodejs server.js",
+                    "py.test -q",
+                ):
                     for _ in range(3):
                         fh.write(json.dumps({"host": "agy", "tool_name": "run_command", "command_line": unsafe_cmd, "decision": "allow", "provenance": "llm_hypothesis", "deciding_node": "judge:claude:opus:low"}) + "\n")
             s = suggest_from_receipts(rec_file, min_count=3)
             self.assertEqual([c["prefix"] for c in s["greenlist_candidates"]], ["agy models"])
             skipped_prefs = {c["prefix"] for c in s["skipped_unsafe_prefixes"]}
-            self.assertIn("rsync", skipped_prefs)
-            self.assertIn("python3.14", skipped_prefs)
-            self.assertIn("/usr/bin/python3", skipped_prefs)
-            self.assertIn("pytest tests/", skipped_prefs)
+            for exp in ("rsync", "python3.14", "/usr/bin/python3", "pytest tests/", "pypy3 app.py", "nodejs server.js", "py.test"):
+                self.assertIn(exp, skipped_prefs)
 
 
 if __name__ == "__main__":

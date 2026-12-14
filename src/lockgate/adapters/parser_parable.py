@@ -38,6 +38,8 @@ _SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"})
 _SHELL_OPT_WITH_ARG = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 _PYTHON_RE = re.compile(r"^python(\d+(\.\d+)?)?$")
 _DYNAMIC_EXPANSION_RE = re.compile(r"\$\(|`|\$\(\(")
+_NOFORK_CMDSUB_RE = re.compile(r"\$\{[\s|]")
+_PLAIN_PARAM_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[?#*$!@-])$")
 _GLOB_CHARS_RE = re.compile(r"[*?\[\]{}]")
 _MAX_EMBEDDED_EXTRACTIONS = 8
 
@@ -278,6 +280,21 @@ def _inspect_python_source(source: str) -> PythonScriptFact:
                         write_targets.append(lit)
                     else:
                         has_dynamic_write = True
+            elif resolved.endswith(".open"):
+                mode_arg = ""
+                if node.args and isinstance(node.args[0], py_ast.Constant) and isinstance(node.args[0].value, str):
+                    mode_arg = node.args[0].value
+                for kw in node.keywords:
+                    if kw.arg == "mode" and isinstance(kw.value, py_ast.Constant) and isinstance(kw.value.value, str):
+                        mode_arg = kw.value.value
+                if any(ch in mode_arg for ch in ("w", "a", "x", "+")):
+                    open_write = True
+                    if isinstance(func, py_ast.Attribute):
+                        lit = _extract_py_str(func.value)
+                        if lit:
+                            write_targets.append(lit)
+                        else:
+                            has_dynamic_write = True
             elif resolved.endswith((".write_text", ".write_bytes", ".unlink", ".rmdir", ".mkdir", ".touch")):
                 open_write = True
                 if isinstance(func, py_ast.Attribute):
@@ -417,8 +434,12 @@ class ParableParserAdapter:
         pipeline_counter = [0]
         cwd_state = [initial_cwd]
         possible_cwds: list[str] = [initial_cwd] if initial_cwd else [""]
+        all_seen_cwds: list[str] = [initial_cwd] if initial_cwd else [""]
+        has_compound_construct = [False]
 
         def _add_possible_cwd(path_str: str) -> None:
+            if path_str and path_str not in all_seen_cwds and len(all_seen_cwds) < 32:
+                all_seen_cwds.append(path_str)
             if path_str and path_str not in possible_cwds:
                 if len(possible_cwds) < 24:
                     possible_cwds.append(path_str)
@@ -545,29 +566,29 @@ class ParableParserAdapter:
                                 _extract_embedded_cmdsubs(raw_v, depth + 1, origin)
                     continue
                 elif ikind in {"binary-op", "comma"}:
-                    walk_arith_expr(getattr(item, "left", None), depth, origin)
-                    walk_arith_expr(getattr(item, "right", None), depth, origin)
+                    walk_arith_expr(getattr(item, "left", None), depth + 1, origin)
+                    walk_arith_expr(getattr(item, "right", None), depth + 1, origin)
                     for sub in _as_nodes(getattr(item, "expressions", None)):
-                        walk_arith_expr(sub, depth, origin)
+                        walk_arith_expr(sub, depth + 1, origin)
                 elif ikind == "assign":
-                    walk_arith_expr(getattr(item, "target", None), depth, origin)
-                    walk_arith_expr(getattr(item, "value", None), depth, origin)
+                    walk_arith_expr(getattr(item, "target", None), depth + 1, origin)
+                    walk_arith_expr(getattr(item, "value", None), depth + 1, origin)
                 elif ikind in {"unary-op", "pre-incr", "post-incr", "pre-decr", "post-decr"}:
-                    walk_arith_expr(getattr(item, "operand", None), depth, origin)
+                    walk_arith_expr(getattr(item, "operand", None), depth + 1, origin)
                 elif ikind == "ternary":
-                    walk_arith_expr(getattr(item, "condition", None), depth, origin)
-                    walk_arith_expr(getattr(item, "if_true", None), depth, origin)
-                    walk_arith_expr(getattr(item, "if_false", None), depth, origin)
+                    walk_arith_expr(getattr(item, "condition", None), depth + 1, origin)
+                    walk_arith_expr(getattr(item, "if_true", None), depth + 1, origin)
+                    walk_arith_expr(getattr(item, "if_false", None), depth + 1, origin)
                 elif ikind == "subscript":
-                    walk_arith_expr(getattr(item, "array", None), depth, origin)
-                    walk_arith_expr(getattr(item, "index", None), depth, origin)
+                    walk_arith_expr(getattr(item, "array", None), depth + 1, origin)
+                    walk_arith_expr(getattr(item, "index", None), depth + 1, origin)
                 elif ikind == "arith-concat":
                     for p in _as_nodes(getattr(item, "parts", None)):
-                        walk_arith_expr(p, depth, origin)
+                        walk_arith_expr(p, depth + 1, origin)
                 elif ikind in {"param", "param-indirect", "param-len"}:
-                    walk_word_parts(item, depth)
+                    walk_word_parts(item, depth + 1)
                 elif ikind == "word":
-                    walk_word_parts(item, depth)
+                    walk_word_parts(item, depth + 1)
                 else:
                     mark_fatal("unrecognized_arith_node", f"Unrecognized arith node: {ikind!r}")
 
@@ -595,12 +616,27 @@ class ParableParserAdapter:
                     for elem in _as_nodes(getattr(part, "elements", None)):
                         walk_word_parts(elem, depth + 1)
                 elif pkind in {"param", "param-indirect", "param-len"}:
-                    # FIX Dippy #3 + Mythos param-indirect / param-len!
+                    # FIX Astra P0-A + Dippy #3: catch Bash 5.3 `${ cmd; }` / `${|cmd;}` no-fork cmdsubs
+                    # (which Parable parses as `param` with leading space or `|`) AND all dynamic fields!
                     for label in ("param", "arg", "pattern", "replacement", "offset", "length"):
                         val = getattr(part, label, None)
                         if not val:
                             continue
                         if isinstance(val, str):
+                            if label == "param" and not _PLAIN_PARAM_RE.match(val):
+                                uncertainties.append(
+                                    ParseUncertainty("non_plain_param", f"{pkind}.param: {val[:80]}")
+                                )
+                                if val[:1] in {" ", "\t", "\n", "|"}:
+                                    # Parable splits `-`, `/`, `:`, etc. inside `${ cmd -flags; }` across param/op/arg/pattern/replacement!
+                                    pieces = [val]
+                                    for extra_lbl in ("op", "arg", "pattern", "replacement"):
+                                        ev = getattr(part, extra_lbl, None)
+                                        if isinstance(ev, str) and ev:
+                                            pieces.append(ev)
+                                    body = "".join(pieces).lstrip(" \t\n|").strip()
+                                    if body:
+                                        parse_and_walk(body, depth + 1, "nofork_cmdsub")
                             if _DYNAMIC_EXPANSION_RE.search(val):
                                 uncertainties.append(
                                     ParseUncertainty("dynamic_param_expansion", f"{pkind}.{label}: {val[:80]}")
@@ -609,11 +645,22 @@ class ParableParserAdapter:
                         else:
                             for sub in _as_nodes(val):
                                 walk_word_parts(sub, depth + 1)
-                elif pkind in {"locale", "number", "var"}:
-                    # `$"..."` (locale) expands `$(...)`/backticks in Bash; also scan number/var value!
+                elif pkind == "locale":
+                    # FIX Astra P0-A + P1-1: Parable locale (`$"..."`) stores text in `.content`!
+                    for attr in ("content", "value", "text"):
+                        raw_v = getattr(part, attr, None)
+                        if isinstance(raw_v, str) and (
+                            _DYNAMIC_EXPANSION_RE.search(raw_v) or _NOFORK_CMDSUB_RE.search(raw_v) or "${" in raw_v
+                        ):
+                            uncertainties.append(ParseUncertainty("dynamic_locale", raw_v[:80]))
+                            parse_and_walk(f'echo "{raw_v}"', depth + 1, "locale")
+                    for sub in _as_nodes(getattr(part, "parts", None)):
+                        walk_word_parts(sub, depth + 1)
+                    continue
+                elif pkind in {"number", "var"}:
                     for attr in ("value", "text", "name"):
                         raw_v = getattr(part, attr, None)
-                        if isinstance(raw_v, str) and _DYNAMIC_EXPANSION_RE.search(raw_v):
+                        if isinstance(raw_v, str) and (_DYNAMIC_EXPANSION_RE.search(raw_v) or _NOFORK_CMDSUB_RE.search(raw_v)):
                             uncertainties.append(ParseUncertainty(f"dynamic_{pkind}", raw_v[:80]))
                             _extract_embedded_cmdsubs(raw_v, depth + 1, pkind)
                     continue
@@ -672,11 +719,14 @@ class ParableParserAdapter:
 
         def handle_simple_command(node: Any, depth: int, origin: str, pipe_id: int) -> None:
             words = _as_nodes(getattr(node, "words", None))
-            if not _bump_nodes(len(words)):
-                return
+            # FIX Astra P1-3: if a single command exceeds max_ast_nodes (e.g. `rm -rf ./x <2050 args>`),
+            # STILL inspect the command head (first 64 words) so deletion DENY dominates over incomplete parse!
+            budget_exceeded = not _bump_nodes(len(words))
+            scan_words = words[:64] if budget_exceeded else words
             raw_values: list[str] = []
-            for w in words:
-                walk_word_parts(w, depth)
+            for w in scan_words:
+                if not budget_exceeded:
+                    walk_word_parts(w, depth)
                 raw_values.append(getattr(w, "value", str(w)))
 
             env_pairs: list[tuple[str, str]] = []
@@ -709,12 +759,14 @@ class ParableParserAdapter:
             if "$" in cmd_raw[0] or "`" in cmd_raw[0]:
                 uncertainties.append(ParseUncertainty("dynamic_executable", f"Dynamic executable: {cmd_raw[0]}"))
 
-            # FIX Mythos B1 & B3: flag unquoted brace expansion (`find . -{delete,print}`, `cat ~/.ss{h,h}/...`)
+            # FIX Mythos B1, B3 & N4: flag unquoted brace expansion & `~+` / `~-` tilde dir expansions!
             for raw_t in cmd_raw:
                 is_single_quoted = len(raw_t) >= 2 and raw_t[0] == "'" and raw_t[-1] == "'" and "'" not in raw_t[1:-1]
                 is_double_quoted = len(raw_t) >= 2 and raw_t[0] == '"' and raw_t[-1] == '"' and '"' not in raw_t[1:-1]
                 if not is_single_quoted and not is_double_quoted and _has_brace_expansion(raw_t):
                     uncertainties.append(ParseUncertainty("brace_expansion", f"Unquoted brace expansion: {raw_t[:80]}"))
+                if not is_single_quoted and (raw_t.startswith(("~+", "~-")) or ":~+" in raw_t or ":~-" in raw_t or "=~+" in raw_t or "=~-" in raw_t):
+                    uncertainties.append(ParseUncertainty("tilde_dir_expansion", f"Tilde PWD/OLDPWD expansion: {raw_t[:80]}"))
 
             # Record path accesses for non-flag args (and key=val args) with ALL possible cwds (fixes Astra P0-B!)
             cwds_snap = tuple(possible_cwds)
@@ -748,11 +800,11 @@ class ParableParserAdapter:
             )
             commands.append(parsed_cmd)
 
-            # FIX Astra P0-B + Mythos B2: accumulate ALL possible cwds across cd/pushd/popd!
-            # Never call os.path.normpath on `..` before symlink resolution (preserves P0-C `link/..`).
-            if exe in {"cd", "pushd"} and pipe_id == -1:
-                if origin in {"if", "for", "while", "until", "case", "for-arith"}:
-                    uncertainties.append(ParseUncertainty("conditional_cd", "Directory change inside control flow"))
+            # FIX Astra P0-B + Mythos N2/N3: track `cd`/`pushd`/`popd` EVERYWHERE (including inside
+            # pipelines `{ cd ~; cat ...; } | cat` and loops `for ...; do cat ...; cd ~; done`)!
+            if exe in {"cd", "pushd"}:
+                if has_compound_construct[0] or pipe_id != -1 or origin != "top":
+                    uncertainties.append(ParseUncertainty("conditional_cd", f"Directory change ({exe}) inside compound/list/pipeline"))
                 cd_args = [t for t in decoded_tokens[1:] if not t.startswith("-") or t == "-"]
                 if not cd_args:
                     home = os.path.expanduser("~")
@@ -776,7 +828,7 @@ class ParableParserAdapter:
                                 _add_possible_cwd(c)
                 else:
                     uncertainties.append(ParseUncertainty("dynamic_cd", f"Dynamic {exe} target: {cd_args[0]}"))
-            elif exe == "popd" and pipe_id == -1:
+            elif exe == "popd":
                 uncertainties.append(ParseUncertainty("dynamic_cd", "popd changes cwd from directory stack"))
 
             # If a wrapper like `sudo bash <<EOF` has a heredoc attached to the outer command, pass heredocs along!
@@ -940,6 +992,26 @@ class ParableParserAdapter:
                     return
                 return
 
+        def _scan_cond_operand(w: Any, depth: int) -> None:
+            """FIX Mythos N1: Bash evaluates `[[ 'a[$(cmd)]' -eq 0 ]]` and `[[ -v 'a[$(cmd)]' ]]`
+            arithmetically EVEN WHEN SINGLE-QUOTED! Always scan raw operand text for cmdsubs!"""
+            walk_word_parts(w, depth)
+            raw_val = getattr(w, "value", "")
+            if isinstance(raw_val, str) and (
+                _DYNAMIC_EXPANSION_RE.search(raw_val) or _NOFORK_CMDSUB_RE.search(raw_val)
+            ):
+                uncertainties.append(ParseUncertainty("cond_expr_dynamic", raw_val[:80]))
+                if _DYNAMIC_EXPANSION_RE.search(raw_val):
+                    _extract_embedded_cmdsubs(raw_val, depth + 1, "cond-expr")
+                if _NOFORK_CMDSUB_RE.search(raw_val):
+                    m_nf = _NOFORK_CMDSUB_RE.search(raw_val)
+                    if m_nf:
+                        tail = raw_val[m_nf.end() :]
+                        end_b = tail.rfind("}")
+                        inner = tail[:end_b].strip() if end_b != -1 else tail.strip()
+                        if inner:
+                            parse_and_walk(inner, depth + 1, "cond-expr")
+
         def walk_cond_expr(node: Any, depth: int) -> None:
             if node is None:
                 return
@@ -953,18 +1025,18 @@ class ParableParserAdapter:
                 for f in ("left", "right"):
                     w = getattr(node, f, None)
                     if w is not None:
-                        walk_word_parts(w, depth)
+                        _scan_cond_operand(w, depth)
             elif ckind == "unary-test":
                 w = getattr(node, "operand", None)
                 if w is not None:
-                    walk_word_parts(w, depth)
+                    _scan_cond_operand(w, depth)
             elif ckind in {"cond-and", "cond-or"}:
-                walk_cond_expr(getattr(node, "left", None), depth)
-                walk_cond_expr(getattr(node, "right", None), depth)
+                walk_cond_expr(getattr(node, "left", None), depth + 1)
+                walk_cond_expr(getattr(node, "right", None), depth + 1)
             elif ckind in {"cond-not", "cond-paren"}:
-                walk_cond_expr(getattr(node, "operand", None) or getattr(node, "inner", None) or getattr(node, "expr", None), depth)
+                walk_cond_expr(getattr(node, "operand", None) or getattr(node, "inner", None) or getattr(node, "expr", None), depth + 1)
             elif ckind == "word":
-                walk_word_parts(node, depth)
+                _scan_cond_operand(node, depth)
             else:
                 mark_fatal("unrecognized_cond_node", f"Unrecognized cond node: {ckind!r}")
 
@@ -989,6 +1061,7 @@ class ParableParserAdapter:
                         continue
                     walk_node(c, depth, "pipeline", cur_pipe)
             elif kind in {"subshell", "brace-group"}:
+                has_compound_construct[0] = True
                 saved_cwd = cwd_state[0]
                 saved_possible = list(possible_cwds)
                 for body in _as_nodes(getattr(node, "body", None) or getattr(node, "commands", None)):
@@ -998,6 +1071,7 @@ class ParableParserAdapter:
                     cwd_state[0] = saved_cwd
                     possible_cwds[:] = saved_possible
             elif kind == "if":
+                has_compound_construct[0] = True
                 for field_name in ("condition", "then_body", "else_body"):
                     for sub in _as_nodes(getattr(node, field_name, None)):
                         walk_node(sub, depth + 1, "if", pipe_id)
@@ -1007,13 +1081,18 @@ class ParableParserAdapter:
                             walk_node(sub, depth + 1, "if", pipe_id)
                 walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
             elif kind in {"for", "while", "until", "select"}:
-                for w in _as_nodes(getattr(node, "words", None)):
+                has_compound_construct[0] = True
+                loop_words = _as_nodes(getattr(node, "words", None))
+                if not _bump_nodes(len(loop_words)):
+                    return
+                for w in loop_words:
                     walk_word_parts(w, depth)
                 for field_name in ("condition", "body"):
                     for sub in _as_nodes(getattr(node, field_name, None)):
                         walk_node(sub, depth + 1, kind, pipe_id)
                 walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
             elif kind == "for-arith":
+                has_compound_construct[0] = True
                 # FIX Astra P1-1: Parable emits `for-arith` with `.init`, `.cond`, `.incr`!
                 for field_name in ("init", "cond", "incr", "step"):
                     val = getattr(node, field_name, None)
@@ -1024,6 +1103,7 @@ class ParableParserAdapter:
                     walk_node(sub, depth + 1, "for-arith", pipe_id)
                 walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
             elif kind == "case":
+                has_compound_construct[0] = True
                 w = getattr(node, "word", None)
                 if w is not None:
                     walk_word_parts(w, depth)
@@ -1043,17 +1123,21 @@ class ParableParserAdapter:
                 for sub in _as_nodes(getattr(node, "pipeline", None) or getattr(node, "command", None)):
                     walk_node(sub, depth, kind, pipe_id)
             elif kind == "coproc":
+                has_compound_construct[0] = True
                 for sub in _as_nodes(getattr(node, "command", None) or getattr(node, "body", None)):
                     walk_node(sub, depth + 1, "coproc", pipe_id)
             elif kind == "function":
+                has_compound_construct[0] = True
                 uncertainties.append(ParseUncertainty("function_def", "Function definition in command"))
                 for sub in _as_nodes(getattr(node, "body", None)):
                     walk_node(sub, depth + 1, "function", pipe_id)
             elif kind == "arith-cmd":
+                has_compound_construct[0] = True
                 # FIX Astra P1-1: Parable emits `arith-cmd`!
                 walk_arith_expr(getattr(node, "expression", None), depth, "arith-cmd")
                 walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
             elif kind == "cond-expr":
+                has_compound_construct[0] = True
                 # FIX Astra P1-1: Parable emits `cond-expr`!
                 walk_cond_expr(getattr(node, "body", None), depth)
                 walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
@@ -1083,5 +1167,7 @@ class ParableParserAdapter:
             output_redirects=tuple(output_redirects),
             input_redirects=tuple(input_redirects),
             env_assignments=tuple(env_assignments_all),
+            all_possible_cwds=tuple(all_seen_cwds),
+            has_compound_construct=has_compound_construct[0],
             parse_error=parse_err,
         )

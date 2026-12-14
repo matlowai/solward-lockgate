@@ -1,4 +1,4 @@
-# solward-lockgate default policy contract (v0.4.0 — Astra + Mythos dual sign-off hardened).
+# solward-lockgate default policy contract (v0.5.0 — Astra + Mythos structural hardening).
 #
 # CONFIG REGIME (Solward discipline):
 #   - Every tunable lives here; there are ZERO hidden code defaults.
@@ -7,16 +7,15 @@
 #   - Bump policy_version whenever you change rules so receipts remain diffable.
 
 schema_version = 1
-policy_version = "0.4.0"
+policy_version = "0.5.0"
 
 [engine]
 max_recursion_depth = 6
 max_command_bytes = 65536
 max_ast_nodes = 2048
 # Single monotonic deadline & SIGALRM watchdog for the entire hook process (must exceed
-# judge.timeout_seconds and stay strictly under hooks.json timeout so fail-closed JSON
-# is guaranteed before the host kills the hook).
-hook_deadline_seconds = 22
+# judge.timeout_seconds and stay strictly under the 20s supervisor / 25s host timeout).
+hook_deadline_seconds = 19
 # What to return on parse failure, incomplete analysis, config error, or unhandled exception.
 # Must be "force_ask" or "deny" (never "allow").
 fail_closed_decision = "force_ask"

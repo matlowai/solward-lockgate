@@ -19,15 +19,16 @@ _SECRET_PATTERNS = (
     re.compile(r"(AKIA[0-9A-Z]{16})"),
     re.compile(r"(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"),
     re.compile(r"(Bearer\s+[A-Za-z0-9._-]{16,})", re.IGNORECASE),
-    # FIX Astra P1: redact BOTH quoted (`password="secret"`, `token='abc'`) and unquoted secret assignments!
-    re.compile(r"((?:password|passwd|secret|token|api_key|apikey|access_key|auth_token)\s*[=:]\s*)(?:\"[^\"]+\"|'[^']+'|[^\s'\"&;]+)", re.IGNORECASE),
+    # FIX Astra P1: redact quoted (`password="secret"`), unquoted (`token=abc`), AND space-separated CLI flags (`--token VALUE`)!
+    re.compile(r"((?:password|passwd|secret|token|api_key|api-key|apikey|access_key|auth_token)\s*[=:]\s*)(?:\"[^\"]+\"|'[^']+'|[^\s'\"&;]+)", re.IGNORECASE),
+    re.compile(r"((?:--(?:password|passwd|secret|token|api-key|api_key|apikey|access-key|auth-token))\s+)(?:\"[^\"]+\"|'[^']+'|[^\s'\"&;]+)", re.IGNORECASE),
 )
 
 
 def redact_text(text: str) -> str:
     out = text
     for pat in _SECRET_PATTERNS:
-        if pat.groups == 1 and pat.pattern.startswith("((?:password"):
+        if pat.groups == 1 and (pat.pattern.startswith("((?:password") or pat.pattern.startswith("((?:--")):
             out = pat.sub(r"\1[REDACTED]", out)
         else:
             out = pat.sub("[REDACTED]", out)

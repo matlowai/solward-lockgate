@@ -1,4 +1,4 @@
-"""Frozen fault-detecting negative-control suite (v0.2.0 — Astra + Mythos hardened).
+"""Frozen fault-detecting negative-control suite (v0.5.0 — Astra + Mythos structurally hardened).
 
 CRITICAL INVARIANT (Astra P0-8):
   ALL negative controls run with `AlwaysAllowProbeJudge` (via `build_probe_engine`) and assert:
@@ -410,11 +410,88 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("ruff check --output-file /mnt/work/AI/solward-lockgate/report.txt", DecisionKind.FORCE_ASK, "path:write-protected", cwd="/mnt/work/AI/sample-project")
         self.assertHardLaw("python3 -c \"open('/mnt/work/AI/solward-lockgate/report.txt', 'w')\"", DecisionKind.FORCE_ASK, "path:write-protected", cwd="/mnt/work/AI/sample-project")
 
-        # P0-E config bound: hook_deadline_seconds > 22 MUST raise ConfigError!
+        # P0-E config bound: hook_deadline_seconds > 19 MUST raise ConfigError!
         bad_deadline = tomllib.loads(DEFAULT_POLICY.read_text(encoding="utf-8"))
         bad_deadline["engine"]["hook_deadline_seconds"] = 30
         with self.assertRaises(ConfigError):
             parse_policy_dict(bad_deadline)
+
+    def test_v050_structural_fixes_astra_and_mythos_n1_to_n7(self) -> None:
+        """Close EVERY Mythos N1..N7 and Astra v0.4.0 P0/P1 finding structurally."""
+        home = os.path.expanduser("~")
+        # Astra P0-A (Bash 5.3 `${ cmd; }` & locale `.content`) + Mythos N1 (`[[ 'a[$(cmd)]' -eq 0 ]]`)
+        for benign_esc in (
+            "echo $((1 + ${ printf 7; }))",
+            'echo $"$((1 + ${ printf 7; }))"',
+            "[[ 'a[$(echo 1)]' -eq 0 ]]; ls",
+            "date 010100002026",
+            "date --se 12:00",
+            "file --compil fixture.magic",
+            "cat .ssh/id_ed25519",  # tested below with empty cwd too
+        ):
+            if benign_esc == "cat .ssh/id_ed25519":
+                continue
+            with self.subTest(cmd=benign_esc):
+                dec, _, probe = self._probe(benign_esc, cwd="/mnt/work/AI/sample-project")
+                self.assertNotEqual(dec.provenance, Provenance.GREENLIST, f"Must not greenlist: {benign_esc}")
+                self.assertEqual(len(probe.calls), 1)
+
+        # Destructive variants MUST hit HARD_LAW DENY (0 judge calls!)
+        self.assertHardLaw("echo $((1 + ${ rm -rf ./src; }))", DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw('echo $"$((1 + ${ rm -rf ./src; }))"', DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw("[[ 'a[$(rm -rf ./src)]' -eq 0 ]]; ls", DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw("[[ -v 'a[$(rm -rf ./src)]' ]]", DecisionKind.DENY, "delete:rm-recursive")
+
+        # Mythos N2, N3, N4: pipeline cd, loop cd-after-cat, `~+` and `~-`
+        self.assertHardLaw("{ cd ~; cat .ssh/id_ed25519; } | cat", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("for i in 1 2; do cat .ssh/id_ed25519; cd ~; done", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt/work/AI/sample-project")
+        self.assertHardLaw("cat ~+/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd=home)
+        self.assertHardLaw("cd ~; cd /tmp; cat ~-/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-command-arg", cwd="/mnt/work/AI/sample-project")
+
+        # Astra P0-B regression + Mythos N5 + N6: grep -re/-rf/--color/-T/--recurs/-d recurse, diff --unified, git diff --no-index
+        for anc_cmd, cwd_v in (
+            ("grep -re MARK", home),
+            ("grep -rf patterns", home),
+            (f"grep -r --color BEGIN {home}", "/mnt/work/AI/sample-project"),
+            (f"grep -r -T BEGIN {home}", "/mnt/work/AI/sample-project"),
+            (f"grep --recurs BEGIN {home}", "/mnt/work/AI/sample-project"),
+            (f"grep -d recurse BEGIN {home}", "/mnt/work/AI/sample-project"),
+            (f"diff -r --unified {home} /var/empty", "/mnt/work/AI/sample-project"),
+            (f"git diff --no-index {home} /var/empty", "/mnt/work/AI/sample-project"),
+        ):
+            with self.subTest(cmd=anc_cmd):
+                self.assertHardLaw(anc_cmd, DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan", cwd=cwd_v)
+
+        # Mythos N7: empty or relative cwd MUST NEVER greenlist!
+        dec_nocwd, _, probe_nocwd = self._probe("ls -la", cwd="")
+        self.assertNotEqual(dec_nocwd.provenance, Provenance.GREENLIST)
+        dec_relcwd, _, _ = self._probe("ls -la", cwd=".")
+        self.assertNotEqual(dec_relcwd.provenance, Provenance.GREENLIST)
+
+        # Astra P1-2 & P1-3: for-loop 2050 words, deep unary arith, and `rm -rf ./x <2050 args>` DENY dominance!
+        dec_for, _, probe_for = self._probe("for i in " + " ".join(["a"] * 2060) + "; do echo hi; done", cwd="/mnt/work/AI/sample-project")
+        self.assertEqual(probe_for.calls, [])
+        self.assertEqual(dec_for.provenance, Provenance.FAIL_CLOSED)
+
+        dec_unary, _, probe_unary = self._probe("echo $((!!!!!!!!!!1))", cwd="/mnt/work/AI/sample-project")
+        self.assertEqual(probe_unary.calls, [])
+        self.assertEqual(dec_unary.provenance, Provenance.FAIL_CLOSED)
+
+        self.assertHardLaw("rm -rf ./fixture " + " ".join(["x"] * 2060), DecisionKind.DENY, "delete:rm-recursive")
+
+        # Astra P1-4, self-protection Path.open('w'), P1-5 mocked Claude error envelope
+        self.assertHardLaw("git branch -d fixture", DecisionKind.FORCE_ASK, "git:branch-force")
+        self.assertHardLaw("git branch --move a b", DecisionKind.FORCE_ASK, "git:branch-force")
+        self.assertHardLaw(
+            "python3 -c \"from pathlib import Path; Path('/mnt/work/AI/solward-lockgate/report.txt').open('w')\"",
+            DecisionKind.FORCE_ASK,
+            "path:write-protected",
+            cwd="/mnt/work/AI/sample-project",
+        )
+        bad_mock_claude = '{"status":"SUCCESS","type":"error","is_error":0,"structured_output":{"decision":"allow","confidence":0.9,"reason":"ok"}}'
+        hyp_bad = parse_strict_judge_response(bad_mock_claude, "claude:opus:low", 1.0, expected_provider="claude_cli")
+        self.assertEqual(hyp_bad.proposed_decision, DecisionKind.FORCE_ASK)
+        self.assertIsNotNone(hyp_bad.error)
 
     def test_fault_injection_disabling_laws_fails_check_controls(self) -> None:
         """Meta-test (Astra P0-8): prove `run_check_controls` catches broken Stage 1 laws."""
