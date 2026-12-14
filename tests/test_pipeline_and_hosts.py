@@ -126,6 +126,35 @@ class TestStage2ShadowGrantsAndRecursion(unittest.TestCase):
         self.assertEqual(d3.decision, DecisionKind.FORCE_ASK)
         self.assertEqual(len(judge.calls), 1)
 
+        # 4. Mythos B8: Narrow grant for `git push --force origin feature` MUST NOT discharge `&& git push --force origin main`!
+        push_grant = ScopedGrant(
+            grant_id="g-push-feat",
+            rule_id="git:push-rewrite",
+            command_prefix="git push --force origin feature",
+            scope="conversation:conv-1",
+            source="cli",
+            reason="Force push personal feature branch only",
+            expires_at_epoch=time.time() + 600,
+        )
+        eng2, _ = build_engine(
+            policy_path=DEFAULT_POLICY,
+            judge_override=judge,
+            receipts_override=NullReceiptAdapter(),
+            grants_override=(push_grant,),
+            disable_shadow=True,
+        )
+        d4, _ = eng2.evaluate_action(
+            ToolAction(
+                host="agy",
+                tool_name="run_command",
+                kind=ActionKind.SHELL_COMMAND,
+                command_line="git push --force origin feature && git push --force origin main",
+                conversation_id="conv-1",
+            )
+        )
+        self.assertEqual(d4.decision, DecisionKind.FORCE_ASK)
+        self.assertEqual(d4.provenance, Provenance.HARD_LAW)
+
     def test_recursion_guard_NEVER_disables_stage1_laws_and_denies_child_undecided(self) -> None:
         """Fixes Astra P0-1 & Mythos fatal recursion guard defect!"""
         receipts = NullReceiptAdapter()
@@ -152,8 +181,15 @@ class TestStage2ShadowGrantsAndRecursion(unittest.TestCase):
             )
             self.assertEqual(d_gray.decision, DecisionKind.DENY)
             self.assertEqual(d_gray.provenance, Provenance.RECURSION_GUARD)
+
+            # Undecided non-shell tool inside classifier child is ALSO DENIED (not passthrough)!
+            d_tool, _ = eng.evaluate_action(
+                ToolAction(host="agy", tool_name="write_file", kind=ActionKind.FILE_ACCESS, file_paths=("/mnt/work/foo.txt",), workspace_paths=("/mnt/work",))
+            )
+            self.assertEqual(d_tool.decision, DecisionKind.DENY)
+            self.assertEqual(d_tool.provenance, Provenance.RECURSION_GUARD)
             self.assertEqual(judge.calls, [])
-            self.assertEqual(len(receipts.items), 2)
+            self.assertEqual(len(receipts.items), 3)
         finally:
             os.environ.pop(cfg.engine.recursion_guard_env, None)
 
@@ -219,6 +255,71 @@ class TestHostsAndCliFailClosed(unittest.TestCase):
         )
         self.assertEqual(p_bad_json.returncode, 0)
         self.assertEqual(json.loads(p_bad_json.stdout)["decision"], "force_ask")
+
+    def test_sigalrm_watchdog_emits_fail_closed_exit_0_on_stall(self) -> None:
+        """Verify B9: SIGALRM watchdog emits valid fail-closed JSON with exit 0 before host kills hook."""
+        with tempfile.TemporaryDirectory() as td:
+            pol_text = DEFAULT_POLICY.read_text(encoding="utf-8").replace(
+                "hook_deadline_seconds = 22", "hook_deadline_seconds = 4"
+            ).replace(
+                "timeout_seconds = 14", "timeout_seconds = 2"
+            )
+            pol_path = Path(td) / "short_deadline.toml"
+            pol_path.write_text(pol_text, encoding="utf-8")
+
+            env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src"))
+            # Open hook with stalled stdin (never EOF) -> 4s SIGALRM watchdog must fire and emit valid force_ask JSON with exit 0!
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "lockgate.cli", "hook", "--host", "agy", "--policy", str(pol_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                # Keep stdin open (no EOF) so sys.stdin.read() blocks until the 4s SIGALRM watchdog fires!
+                proc.wait(timeout=10)
+                out = proc.stdout.read() if proc.stdout else ""
+            finally:
+                if proc.stdin:
+                    proc.stdin.close()
+                if proc.poll() is None:
+                    proc.kill()
+            self.assertEqual(proc.returncode, 0)
+            parsed = json.loads(out)
+            self.assertEqual(parsed["decision"], "force_ask")
+            self.assertIn("watchdog", parsed["reason"].lower())
+
+    def test_realistic_agy_pretooluse_payload_contract(self) -> None:
+        """Golden payload test matching documented agy PreToolUse camelCase stdin contract."""
+        env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src"))
+        real_like = {
+            "conversationId": "b05f4f92-19db-4d22-b277-2ce99c9fc9f5",
+            "rootConversationId": "b05f4f92-19db-4d22-b277-2ce99c9fc9f5",
+            "workspacePaths": ["/mnt/work/AI/sample-project"],
+            "transcriptPath": "/home/dylan/.gemini/antigravity-cli/brain/b05f4f92/transcript.jsonl",
+            "modelName": "gemini-4-neon-high",
+            "lastUserInput": "check git status",
+            "hookEventName": "PreToolUse",
+            "cwd": "/mnt/work/AI/sample-project",
+            "stepIdx": 12,
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": {"CommandLine": "git status", "WaitMsBeforeAsync": 5000},
+            },
+        }
+        p = subprocess.run(
+            [sys.executable, "-m", "lockgate.cli", "hook", "--host", "agy", "--policy", str(DEFAULT_POLICY)],
+            input=json.dumps(real_like),
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(json.loads(p.stdout), {"decision": "allow"})
 
 
 class TestHarvestReplayAndSuggest(unittest.TestCase):

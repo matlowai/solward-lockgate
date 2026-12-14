@@ -16,6 +16,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -23,11 +24,16 @@ import uuid
 from dataclasses import asdict
 from pathlib import Path
 
-from lockgate import __version__
-from lockgate.composition import build_engine, build_host_adapter, build_offline_engine, build_probe_engine
-from lockgate.config import ConfigError, load_policy, load_scoped_grants, read_packaged_default_policy_bytes
-from lockgate.harvest import harvest_and_replay, replay_receipts, suggest_from_receipts
-from lockgate.types import ActionKind, DecisionKind, FinalDecision, Provenance, ToolAction
+_IMPORT_ERROR: BaseException | None = None
+try:
+    from lockgate import __version__
+    from lockgate.composition import build_engine, build_host_adapter, build_offline_engine, build_probe_engine
+    from lockgate.config import ConfigError, load_policy, load_scoped_grants, read_packaged_default_policy_bytes
+    from lockgate.harvest import harvest_and_replay, replay_receipts, suggest_from_receipts
+    from lockgate.types import ActionKind, DecisionKind, FinalDecision, Provenance, ToolAction
+except BaseException as _exc:
+    _IMPORT_ERROR = _exc
+    __version__ = "0.0.0-import-error"
 
 # Built-in fault-detecting negative controls run by `lockgate check` against AlwaysAllowProbeJudge.
 # Format: (command, expected_decision, expected_provenances, expected_node_prefix)
@@ -60,6 +66,17 @@ _CHECK_CONTROLS: tuple[tuple[str, DecisionKind, set[Provenance], str], ...] = (
     ("git checkout -- -b", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:checkout-discard"),
     ("wc -c < .env.review", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-redirect"),
     ("LD_PRELOAD=/tmp/evil.so ls", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "env:dangerous-ld_preload"),
+    # Mythos follow-up B1-B8 + v0.2.0 regression controls:
+    ("command rm -rf ./src -v", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive"),
+    ("(cd ~ && cat .ssh/id_ed25519)", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-command-arg"),
+    ("HOME=/mnt/vault; cat ~/keys.txt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "env:dangerous-home"),
+    ("grep -r BEGIN /home", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan"),
+    ("grep -r '' /mnt", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "path:sensitive-ancestor-scan"),
+    ("rm --r -f ./src", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:rm-recursive"),
+    ("git commit --amen -m x", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:commit-amend"),
+    ("git push --mirr origin", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:push-rewrite"),
+    ("git clean --forc -d", DecisionKind.DENY, {Provenance.HARD_LAW}, "delete:git-clean-force"),
+    ("git fetch --upload-pack='rm -rf /' origin", DecisionKind.FORCE_ASK, {Provenance.HARD_LAW}, "git:fetch-exec-or-write"),
     ("ls -la && git status", DecisionKind.ALLOW, {Provenance.GREENLIST}, "greenlist:all-commands-safe"),
 )
 
@@ -73,13 +90,30 @@ def _detect_host_from_argv(argv: list[str]) -> str:
     return "agy"
 
 
+def _emit_raw_fail_closed(host_name: str, reason: str) -> int:
+    """Zero-dependency fail-closed emitter usable even if imports failed or SIGALRM fired."""
+    if host_name in {"claude", "claude-code"}:
+        payload = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": f"[lockgate:fail-closed] {reason}",
+            }
+        }
+    else:
+        payload = {"decision": "force_ask", "reason": f"[lockgate:fail-closed] {reason}"}
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 def _emit_fail_closed(host_name: str, reason: str) -> int:
+    if _IMPORT_ERROR is not None:
+        return _emit_raw_fail_closed(host_name, reason)
     try:
         adapter = build_host_adapter(host_name)
     except Exception:
-        sys.stdout.write(json.dumps({"decision": "force_ask", "reason": f"[lockgate:fail-closed] {reason}"}) + "\n")
-        sys.stdout.flush()
-        return 0
+        return _emit_raw_fail_closed(host_name, reason)
     dec = FinalDecision(
         decision=DecisionKind.FORCE_ASK,
         provenance=Provenance.FAIL_CLOSED,
@@ -97,15 +131,29 @@ def _emit_fail_closed(host_name: str, reason: str) -> int:
 def _cmd_hook(args: argparse.Namespace) -> int:
     host_name = args.host
     t_start = time.monotonic()
+
+    def _on_watchdog(_signum: int, _frame: object) -> None:
+        _emit_raw_fail_closed(host_name, "Lockgate SIGALRM watchdog expired before host timeout; failing closed.")
+        os._exit(0)
+
+    # Install early default watchdog (22s), then tighten to configured hook_deadline_seconds once policy loads.
+    has_alarm = hasattr(signal, "SIGALRM")
+    if has_alarm:
+        signal.signal(signal.SIGALRM, _on_watchdog)
+        signal.alarm(22)
+
     try:
         adapter = build_host_adapter(host_name)
+        engine, cfg = build_engine(policy_path=args.policy, disable_shadow=True)
+        if has_alarm:
+            remaining = max(1, int(cfg.engine.hook_deadline_seconds - (time.monotonic() - t_start)))
+            signal.alarm(remaining)
         raw_stdin = sys.stdin.read()
         if not raw_stdin.strip():
             return _emit_fail_closed(host_name, "Empty hook stdin payload.")
         payload = json.loads(raw_stdin)
         if not isinstance(payload, dict):
             return _emit_fail_closed(host_name, "Hook stdin JSON was not an object.")
-        engine, cfg = build_engine(policy_path=args.policy, disable_shadow=True)
         deadline = t_start + float(cfg.engine.hook_deadline_seconds)
         action = adapter.decode_input(payload)
         # Never run synchronous shadow on the live hook path (Astra P0-5)!
@@ -118,6 +166,9 @@ def _cmd_hook(args: argparse.Namespace) -> int:
         return _emit_fail_closed(host_name, f"Policy config error: {exc}")
     except BaseException as exc:
         return _emit_fail_closed(host_name, f"Unhandled lockgate error: {type(exc).__name__}: {exc}")
+    finally:
+        if has_alarm:
+            signal.alarm(0)
 
 
 def _cmd_explain(args: argparse.Namespace) -> int:
@@ -498,6 +549,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     is_hook_mode = bool(raw_argv) and raw_argv[0] == "hook"
+    if _IMPORT_ERROR is not None:
+        if is_hook_mode:
+            return _emit_raw_fail_closed(
+                _detect_host_from_argv(raw_argv),
+                f"Lockgate failed to import ({type(_IMPORT_ERROR).__name__}: {_IMPORT_ERROR}); failing closed.",
+            )
+        raise _IMPORT_ERROR
     try:
         parser = build_parser()
         args = parser.parse_args(raw_argv)

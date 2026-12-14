@@ -1,4 +1,4 @@
-# solward-lockgate default policy contract (v0.2.0 — Astra + Mythos hardened).
+# solward-lockgate default policy contract (v0.3.0 — Astra + Mythos B1-B9 hardened).
 #
 # CONFIG REGIME (Solward discipline):
 #   - Every tunable lives here; there are ZERO hidden code defaults.
@@ -7,14 +7,15 @@
 #   - Bump policy_version whenever you change rules so receipts remain diffable.
 
 schema_version = 1
-policy_version = "0.2.0"
+policy_version = "0.3.0"
 
 [engine]
 max_recursion_depth = 6
 max_command_bytes = 65536
 max_ast_nodes = 2048
-# Single monotonic deadline for the entire hook process (must exceed judge.timeout_seconds
-# and stay comfortably under hooks.json timeout so fail-closed JSON is guaranteed before SIGKILL).
+# Single monotonic deadline & SIGALRM watchdog for the entire hook process (must exceed
+# judge.timeout_seconds and stay strictly under hooks.json timeout so fail-closed JSON
+# is guaranteed before the host kills the hook).
 hook_deadline_seconds = 22
 # What to return on parse failure, incomplete analysis, config error, or unhandled exception.
 # Must be "force_ask" or "deny" (never "allow").
@@ -50,6 +51,11 @@ sensitive_paths = [
   "~/.ssh",
   "~/.aws",
   "~/.gnupg",
+  "~/.netrc",
+  "~/.git-credentials",
+  "~/.gitconfig",
+  "~/.config/gh",
+  "~/.claude/.credentials.json",
   "~/.config/solward-lockgate",
   "~/.gemini/antigravity-cli/settings.json",
   "~/.gemini/config/hooks.json",
@@ -69,10 +75,12 @@ write_protected_paths = [
 # Explicit benign template suffixes exempted from `.env.*` matching (e.g. `.env.example`).
 env_benign_suffixes = [".example", ".sample", ".template"]
 
-# Dangerous env vars that can hijack execution or tamper with Lockgate itself.
+# Dangerous env vars that can hijack execution, redirect ~/`cd`, or tamper with Lockgate itself.
 dangerous_env_vars = [
   "LOCKGATE_CLASSIFIER_ACTIVE",
   "LOCKGATE_POLICY",
+  "HOME",
+  "CDPATH",
   "LD_PRELOAD",
   "LD_LIBRARY_PATH",
   "DYLD_INSERT_LIBRARIES",
@@ -96,17 +104,18 @@ dangerous_env_vars = [
 safe_env_var_values = { PAGER = ["cat", ""], GIT_PAGER = ["cat", ""] }
 
 [greenlist]
-# Tight, audited list of read-only commands (bare name or system /bin, /usr/bin ONLY — never ./ls!).
-# NOTE: `uniq` (writes 2nd positional arg) and `sort` (writes -o) are deliberately NOT in simple_commands.
+# Tight, audited list of pure read-only commands (bare name or normalized system /bin, /usr/bin ONLY).
+# NOTE: `uniq`, `sort`, and `nvidia-smi` (accepts `-f FILE`) are NOT blindly greenlisted here.
 simple_commands = [
   "cd", "ls", "ll", "la", "pwd", "whoami", "id", "uname", "hostname", "date", "uptime",
   "echo", "true", "false", "basename", "dirname", "realpath", "readlink",
   "cat", "head", "tail", "wc", "cut", "tr", "nl", "fold", "fmt",
-  "grep", "egrep", "fgrep", "diff", "cmp", "comm", "stat", "file", "du", "df",
+  "grep", "egrep", "fgrep", "rg", "diff", "cmp", "comm", "stat", "file", "du", "df",
   "which", "type", "sha256sum", "md5sum", "b2sum", "cksum",
-  "ps", "pgrep", "free", "lscpu", "lsblk", "nvidia-smi", "jq",
+  "ps", "pgrep", "free", "lscpu", "lsblk", "jq",
 ]
-# Allow strictly read-only `find` (ZERO -delete, -exec*, -ok*, -fprint*, -fls, no variable/glob sensitive match).
+# Allow strictly read-only `find` (ZERO -delete, -exec*, -ok*, -fprint*, -fls, no brace/glob tricks,
+# no ancestor of sensitive_paths).
 allow_readonly_find = true
 # Safe git read-only subcommands (ONLY when no -c/--config-env/--output/--upload-pack/mutating flags appear).
 safe_git_subcommands = [
@@ -114,26 +123,16 @@ safe_git_subcommands = [
   "ls-files", "ls-tree", "cat-file", "merge-base", "blame", "shortlog",
   "check-ignore", "symbolic-ref", "for-each-ref", "remote", "tag", "branch",
 ]
-# Trusted workspace dev/test runners: ONLY greenlit when effective cwd is inside `trusted_workspace_roots`
-# AND no mutating flags (like `--fix`, `--unsafe-fixes`) are present.
+# Trusted workspace dev/test runners: empty by default for safest initial rollout (Mythos B7).
+# Operators can explicitly opt into trusted runners inside `trusted_workspace_roots`, e.g.:
+#   trusted_dev_subcommands = [["cargo", "check"], ["cargo", "test"], ["ruff", "check"]]
 trusted_workspace_roots = ["/mnt/work"]
-trusted_dev_subcommands = [
-  ["pytest", ""],
-  ["cargo", "check"],
-  ["cargo", "test"],
-  ["cargo", "clippy"],
-  ["cargo", "metadata"],
-  ["cargo", "tree"],
-  ["go", "test"],
-  ["go", "vet"],
-  ["ruff", "check"],
-  ["mypy", ""],
-  ["rg", ""],
-]
+trusted_dev_subcommands = []
 # Extra user-approved exact command prefixes (populated manually or via audited `lockgate harvest`).
 extra_allowed_prefixes = []
 # Non-shell tools auto-allowed by the hook ONLY when required path args are valid,
-# inside workspace_paths (when path-bearing), and NOT touching sensitive_paths.
+# `workspace_paths` is non-empty (for file tools), target is inside `workspace_paths`,
+# and target does NOT touch sensitive_paths.
 auto_allow_tools = [
   "search_web",
   "read_file",
@@ -144,8 +143,8 @@ auto_allow_tools = [
 
 [grants]
 # Optional user-controlled scoped grants JSON file (must be absolute or ~/..., never repo-local).
-# Empty string disables scoped grants.
-path = "~/.config/solward-lockgate/grants.json"
+# Empty string disables scoped grants (recommended for initial rollout).
+path = ""
 
 [context]
 # ContextPort feeds recent conversation turns as REFERENCE_ONLY to the Stage 2 judge.
@@ -158,6 +157,7 @@ redact_context_secrets = true
 
 [judge]
 # Stage 2 backend for UNDECIDED (gray-area) commands.
+# Recommended rollout: verify deterministically with "fail_ask" first, then switch to "claude_cli" (opus/low) or "agy_cli".
 # Options: "claude_cli" | "agy_cli" | "fail_ask" | "allow_passthrough"
 provider = "claude_cli"
 model = "opus"
@@ -169,7 +169,7 @@ neutral_cwd = "~/.config/solward-lockgate/judge-cwd"
 timeout_seconds = 14
 # Minimum confidence (0.0..1.0) required to accept an LLM "allow" hypothesis; below this -> force_ask.
 min_allow_confidence = 0.75
-# Optional shadow judge (evaluated offline via `lockgate replay --shadow`, NEVER blocks live hook deadline).
+# Optional shadow judge (evaluated offline via `lockgate explain --shadow`, NEVER blocks live hook deadline).
 # Options: "none" | "claude_cli" | "agy_cli" | "fail_ask"
 shadow_provider = "none"
 shadow_model = "gemini-4-hydrogen-low"

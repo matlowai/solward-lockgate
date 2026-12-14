@@ -17,17 +17,23 @@ Built after auditing `destructive_command_guard`, `cc-safety-net`, and `Dippy` l
    - **Stage 2 (Configurable LLM Judge + Shadow Mode):** Only the remaining gray area escalates to `JudgePort` — defaulting to **`claude_cli`** (`opus` at `effort = "low"`, `--tools ""`, `--no-session-persistence`) or swappable in one line of `policy.toml` to **`agy_cli`** (`claude-opus-5-5-low` / `gemini-4-hydrogen-low`), **`fail_ask`**, or **`allow_passthrough`**, with `LOCKGATE_CLASSIFIER_ACTIVE=1` recursion guard, bounded `REFERENCE_ONLY` transcript tail, strict JSON schema, and inner timeout fail-closed. Supports running a candidate judge in `shadow_provider` mode without affecting live decisions.
 5. **History harvesting & replay (`harvest`, `replay`, `skills/lockgate-onboard/SKILL.md`)**: Crawl existing `agy` / Claude Code / `pi` / Codex JSONL logs to replay past commands against `policy.toml` and surface recurring greenlist candidates — or use the onboarding skill to interview unsatisfied policy slots interactively.
 
-## Quickstart
+## Quickstart (Pinned Non-Editable Install Recommended)
+
+Install into an isolated, non-editable venv so edits in your working checkout never affect the live security gate:
 
 ```bash
-# Editable install (exposes the `lockgate` CLI)
-pip install --no-build-isolation --no-deps -e /mnt/work/AI/solward-lockgate
+python3 -m venv ~/.local/share/solward-lockgate/venv
+~/.local/share/solward-lockgate/venv/bin/pip install --no-build-isolation --no-deps /mnt/work/AI/solward-lockgate
+ln -sf ~/.local/share/solward-lockgate/venv/bin/lockgate ~/.local/bin/lockgate
 
-# Create ~/.config/solward-lockgate/policy.toml and print the agy hooks.json snippet
+# Create ~/.config/solward-lockgate/policy.toml (0600) and print the agy hooks.json snippet
 lockgate init
 
-# Validate schema + run built-in negative-control bypass suite
+# Validate schema + run built-in fault-detecting negative-control suite
 lockgate check
+```
+
+*(Note on latency: in-process evaluation takes ~0.1–0.3 ms; full cold Python subprocess hook startup is ~75–80 ms on this hardware.)*
 
 # Trace any command offline
 lockgate explain "git push --force-with-lease origin main"

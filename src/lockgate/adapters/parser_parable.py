@@ -38,7 +38,9 @@ _SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "fish"})
 _SHELL_OPT_WITH_ARG = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 _PYTHON_RE = re.compile(r"^python(\d+(\.\d+)?)?$")
 _DYNAMIC_EXPANSION_RE = re.compile(r"\$\(|`|\$\(\(")
-_GLOB_CHARS_RE = re.compile(r"[*?\[\]]")
+_GLOB_CHARS_RE = re.compile(r"[*?\[\]{}]")
+_BRACE_EXPANSION_RE = re.compile(r"\{[^}]*(?:,|\.\.)[^}]*\}")
+_MAX_EMBEDDED_EXTRACTIONS = 8
 
 _SIMPLE_WRAPPERS = frozenset(
     {
@@ -359,14 +361,39 @@ class ParableParserAdapter:
                 walk_node(node, depth, origin, pipe_id)
 
         def _extract_embedded_cmdsubs(text: str, depth: int, origin: str) -> None:
-            """Extract and scan embedded `$(...)` snippets safely (handles multiple per string)."""
+            """Extract and scan embedded `$(...)` and backtick snippets with strict iteration cap (fixes B9)."""
+            # 1. Backtick command substitutions `` `...` ``
+            bt_count = 0
+            bt_idx = 0
+            while bt_idx < len(text):
+                start = text.find("`", bt_idx)
+                if start == -1:
+                    break
+                end = text.find("`", start + 1)
+                if end == -1:
+                    mark_fatal("unclosed_backtick", f"Unclosed backtick in {origin}")
+                    return
+                bt_count += 1
+                if bt_count > _MAX_EMBEDDED_EXTRACTIONS:
+                    mark_fatal("embedded_cmdsub_budget", f"Too many backtick substitutions in {origin}")
+                    return
+                inner = text[start + 1 : end]
+                if inner.strip():
+                    parse_and_walk(inner, depth, origin)
+                bt_idx = end + 1
+
+            # 2. `$(...)` command substitutions with hard cap preventing quadratic re-parse
             idx = 0
             n = len(text)
+            extractions = 0
             while idx < n:
                 start = text.find("$(", idx)
                 if start == -1:
                     break
-                # Parse via Parable by wrapping `echo <slice>` so nested quoting/parens parse faithfully.
+                extractions += 1
+                if extractions > _MAX_EMBEDDED_EXTRACTIONS:
+                    mark_fatal("embedded_cmdsub_budget", f"Too many embedded $(...) substitutions in {origin}")
+                    return
                 snippet = text[start:]
                 try:
                     sub_nodes = parable_parse(f"echo {snippet}")
@@ -374,7 +401,6 @@ class ParableParserAdapter:
                         walk_node(sn, depth, origin)
                     return
                 except Exception:
-                    # Fall back to scanning remainder up to closing paren and mark uncertain
                     end = text.find(")", start + 2)
                     inner = text[start + 2 : end] if end != -1 else text[start + 2 :]
                     if inner.strip():
@@ -542,6 +568,14 @@ class ParableParserAdapter:
 
             cmd_raw = raw_values[idx:]
             if not cmd_raw:
+                # FIX Mythos B4: standalone variable assignments (`HOME=/mnt/vault; ...`) are ALWAYS uncertain!
+                if env_pairs:
+                    uncertainties.append(
+                        ParseUncertainty(
+                            "standalone_assignment",
+                            f"Standalone variable assignment: {', '.join(k for k, _ in env_pairs)}",
+                        )
+                    )
                 walk_redirects(getattr(node, "redirects", None), depth, pipe_id=pipe_id)
                 return
 
@@ -549,6 +583,13 @@ class ParableParserAdapter:
             exe, raw_exe = _normalize_executable(cmd_raw[0])
             if "$" in cmd_raw[0] or "`" in cmd_raw[0]:
                 uncertainties.append(ParseUncertainty("dynamic_executable", f"Dynamic executable: {cmd_raw[0]}"))
+
+            # FIX Mythos B1 & B3: flag unquoted brace expansion (`find . -{delete,print}`, `cat ~/.ss{h,h}/...`)
+            for raw_t in cmd_raw:
+                is_single_quoted = len(raw_t) >= 2 and raw_t[0] == "'" and raw_t[-1] == "'" and "'" not in raw_t[1:-1]
+                is_double_quoted = len(raw_t) >= 2 and raw_t[0] == '"' and raw_t[-1] == '"' and '"' not in raw_t[1:-1]
+                if not is_single_quoted and not is_double_quoted and _BRACE_EXPANSION_RE.search(raw_t):
+                    uncertainties.append(ParseUncertainty("brace_expansion", f"Unquoted brace expansion: {raw_t[:80]}"))
 
             # Record path accesses for non-flag args (and key=val args) with current effective_cwd
             for raw_t, dec_t in zip(cmd_raw[1:], decoded_tokens[1:]):
@@ -580,8 +621,10 @@ class ParableParserAdapter:
             )
             commands.append(parsed_cmd)
 
-            # Track sequential `cd <target>` for subsequent commands in the same list!
-            if exe == "cd" and depth == 0 and pipe_id == -1:
+            # FIX Mythos B2: track `cd <target>` at ANY depth (subshells, brace groups, if-branches)!
+            if exe == "cd" and pipe_id == -1:
+                if origin in {"if", "for", "while", "until", "case", "for-arith"}:
+                    uncertainties.append(ParseUncertainty("conditional_cd", "Directory change inside control flow"))
                 cd_args = [t for t in decoded_tokens[1:] if not t.startswith("-")]
                 if not cd_args:
                     cwd_state[0] = os.path.expanduser("~")
@@ -668,8 +711,9 @@ class ParableParserAdapter:
                 return
 
             if exe in _SIMPLE_WRAPPERS:
-                # FIX Astra false-positive: `command -v foo` / `command -V foo` is a pure PATH lookup, NOT execution!
-                if exe == "command" and any(t in {"-v", "-V"} for t in toks[1:]):
+                # FIX Mythos v0.2.0 regression: ONLY `command -v`/`command -V` as FIRST arg is a lookup!
+                # (`command rm -rf ./src -v` MUST still unwrap and catch `rm -rf ./src`!)
+                if exe == "command" and len(toks) >= 2 and toks[1] in {"-v", "-V"}:
                     return
                 flags_with_arg = _WRAPPER_FLAGS_WITH_ARG.get(exe, set())
                 i = 1

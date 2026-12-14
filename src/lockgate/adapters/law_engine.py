@@ -103,9 +103,10 @@ _GIT_GLOBAL_FLAGS_WITH_ARG = frozenset(
 _NODE_DELETE_RE = re.compile(r"\b(rmSync|rmdirSync|unlinkSync|fs\.promises\.rm|fs\.rm)\s*\(")
 _DISK_DESTROY_EXES = frozenset({"shred", "wipefs", "fdisk", "parted", "sfdisk", "gdisk", "blkdiscard"})
 _SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/")
-_GLOB_RE = re.compile(r"[*?\[\]]")
+_GLOB_RE = re.compile(r"[*?\[\]{}]")
 _TEXT_ONLY_COMMANDS = frozenset({"echo", "true", "false"})
 _MUTATING_PATH_COMMANDS = frozenset({"rm", "mv", "cp", "ln", "tee", "chmod", "chown", "truncate", "touch", "sed", "uniq", "sort", "dd", "install", "rsync", "patch"})
+_WRITE_OUTPUT_FLAG_PREFIXES = ("--output-file=", "--output=", "--filename=", "--basetemp=", "--log-file=", "-o=", "-f=")
 _WRITE_FILE_TOOLS = frozenset({"write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content", "Write", "Edit", "MultiEdit", "NotebookEdit", "write", "edit"})
 _SENSITIVE_HINT_TOKENS = (".ssh", ".aws", ".gnupg", ".env", "vault", ".gemini", ".claude", "solward-lockgate", ".bashrc", ".zshrc")
 
@@ -268,10 +269,33 @@ def _parse_git_invocation(tokens: tuple[str, ...]) -> tuple[str, tuple[str, ...]
 
 
 def _is_trusted_executable_path(raw_executable: str) -> bool:
-    """Reject relative/untrusted paths like `./ls` or `/tmp/x/pytest` from greenlist."""
+    """Reject relative/traversal/untrusted paths like `./ls`, `/usr/bin/../../tmp/x/ls` (Mythos B6)."""
     if "/" not in raw_executable:
         return True
-    return raw_executable.startswith(_SYSTEM_BIN_PREFIXES)
+    if ".." in raw_executable.split("/"):
+        return False
+    norm = os.path.normpath(raw_executable)
+    return norm.startswith(_SYSTEM_BIN_PREFIXES)
+
+
+def _is_ancestor_of_sensitive(candidate: str, sensitive_patterns: tuple[str, ...], cwd: str) -> str | None:
+    """True if `candidate` is an ancestor directory of any absolute/~ sensitive path (Mythos B5)."""
+    if not candidate or candidate.startswith("-"):
+        return None
+    norm_cand = _normalize_path_str(candidate, cwd)
+    for pat in sensitive_patterns:
+        pat_clean = pat.rstrip("/")
+        if not pat_clean.startswith(("~/", "/")):
+            continue
+        norm_pat = os.path.normpath(os.path.expanduser(pat_clean))
+        if norm_cand == "/" or norm_pat == norm_cand or norm_pat.startswith(norm_cand + os.sep):
+            return pat
+    return None
+
+
+def _matches_long_prefix(token: str, full_flag: str, min_len: int) -> bool:
+    """Match GNU/git unique-prefix long options (e.g. `--r` for `--recursive`, `--amen` for `--amend`)."""
+    return len(token) >= min_len and token.startswith("--") and full_flag.startswith(token)
 
 
 def _is_inside_roots(cwd: str, roots: tuple[str, ...]) -> bool:
@@ -413,7 +437,11 @@ class DeterministicLawEngine:
                         matched_command=f"{pa.command_exe} {pa.raw_path}",
                     )
                 )
-            elif pa.access_kind == "redirect_out" or (pa.access_kind == "arg" and pa.command_exe in _MUTATING_PATH_COMMANDS):
+            elif (
+                pa.access_kind == "redirect_out"
+                or (pa.access_kind == "arg" and pa.command_exe in _MUTATING_PATH_COMMANDS)
+                or (pa.access_kind == "arg" and pa.raw_path.startswith(_WRITE_OUTPUT_FLAG_PREFIXES))
+            ):
                 wp_hit = _matches_sensitive_path(
                     pa.raw_path,
                     self._cfg.laws.write_protected_paths,
@@ -557,13 +585,13 @@ class DeterministicLawEngine:
             )
 
         if action.tool_name in self._auto_allow_tools:
-            # Do NOT blindly widen host permissions outside workspace_paths for file tools!
-            if action.kind == ActionKind.FILE_ACCESS and action.workspace_paths:
-                if not action.file_paths:
+            # Never auto-allow file tools without verified workspace_paths containment (Mythos finding)!
+            if action.kind == ActionKind.FILE_ACCESS:
+                if not action.workspace_paths or not action.file_paths:
                     return LawVerdict(
                         outcome=LawOutcome.UNDECIDED,
-                        rule_id=f"law:tool-{action.tool_name}-no-path",
-                        reason=f"File tool '{action.tool_name}' had no concrete path to verify against workspace.",
+                        rule_id=f"law:tool-{action.tool_name}-unscoped",
+                        reason=f"File tool '{action.tool_name}' lacked workspace_paths or path to verify containment.",
                     )
                 for fp in action.file_paths:
                     norm_fp = _normalize_path_str(fp, action.cwd)
@@ -714,25 +742,27 @@ class DeterministicLawEngine:
                     )
                 )
 
-        # Catch recursive/broad grep/rg/find directly over `~` or `$HOME` (Mythos F5 `grep -r BEGIN ~`)
+        # Catch recursive/broad grep/rg/find scanning ANY ancestor of a sensitive path (Mythos B5: `/home`, `/mnt`, `~`, `/`)!
         if exe in {"grep", "egrep", "fgrep", "rg", "find"}:
             eff_cwd = cmd.effective_cwd or default_cwd
-            home = os.path.normpath(os.path.expanduser("~"))
+            # For grep/egrep/fgrep/rg: first non-flag arg is the search pattern unless -e/-f used; paths follow (or check all non-flag args for path-like ancestors).
             for t in args:
                 if t.startswith("-"):
                     continue
-                if t in {"~", "~/", "$HOME", "${HOME}"} or _normalize_path_str(t, eff_cwd) == home:
-                    out.append(
-                        LawViolation(
-                            outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
-                            rule_id="path:sensitive-home-scan",
-                            reason=f"{self._cfg.laws.sensitive_path_reason} (broad scan of home directory via {exe})",
-                            non_overridable=True,
-                            matched_command=" ".join(toks[:5]),
-                            command_index=cmd_index,
+                if t in {"~", "~/", "$HOME", "${HOME}"} or t.startswith(("/", "~/")):
+                    anc_hit = _is_ancestor_of_sensitive(t, self._cfg.laws.sensitive_paths, eff_cwd)
+                    if anc_hit:
+                        out.append(
+                            LawViolation(
+                                outcome=_law_outcome(self._cfg.laws.sensitive_path_action),
+                                rule_id="path:sensitive-ancestor-scan",
+                                reason=f"{self._cfg.laws.sensitive_path_reason} ({exe} scans ancestor '{t}' of protected '{anc_hit}')",
+                                non_overridable=True,
+                                matched_command=" ".join(toks[:5]),
+                                command_index=cmd_index,
+                            )
                         )
-                    )
-                    break
+                        break
 
         return out
 
@@ -744,8 +774,8 @@ class DeterministicLawEngine:
         targets: list[str] = list(post_dd)
 
         for t in flags_part:
-            # GNU getopt accepts unique long prefixes like `--rec`, `--recurs`, `--recursive`
-            if t.startswith("--rec") and "--recursive".startswith(t):
+            # GNU getopt accepts unique long prefixes down to `--r` for `--recursive` (Mythos P1-4)
+            if _matches_long_prefix(t, "--recursive", 3):
                 recursive = True
             elif t.startswith("-") and not t.startswith("--") and len(t) > 1:
                 if "r" in t[1:] or "R" in t[1:]:
@@ -895,12 +925,34 @@ class DeterministicLawEngine:
 
         pre_dd, post_dd = _split_before_double_dash(sub_args)
 
+        # Check `--upload-pack` / `--receive-pack` / `--output` BEFORE subcommand elifs so push/fetch are covered!
+        if subcmd in {"difftool", "mergetool"} or any(
+            t.startswith(("--upload-pack", "--receive-pack", "--output=")) or t == "--output"
+            for t in pre_dd
+        ):
+            out.append(
+                LawViolation(
+                    outcome=LawOutcome.FORCE_ASK,
+                    rule_id=f"git:{subcmd}-exec-or-write",
+                    reason=f"git {subcmd} invokes an external tool or writes output files.",
+                    non_overridable=True,
+                    matched_command=" ".join(toks[:5]),
+                    command_index=cmd_index,
+                )
+            )
+
         if subcmd == "push":
             flagged = False
             for t in pre_dd:
                 if (
-                    t in {"-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "-d", "--prune"}
-                    or t.startswith(("--force-with-lease=", "--force-if-includes=", "--force-w", "--force-i"))
+                    t in {"-f", "-d"}
+                    or _matches_long_prefix(t, "--force", 5)
+                    or _matches_long_prefix(t, "--force-with-lease", 9)
+                    or _matches_long_prefix(t, "--force-if-includes", 9)
+                    or _matches_long_prefix(t, "--mirror", 5)
+                    or _matches_long_prefix(t, "--delete", 5)
+                    or _matches_long_prefix(t, "--prune", 5)
+                    or t.startswith(("--force-with-lease=", "--force-if-includes="))
                     or (t.startswith("-") and not t.startswith("--") and ("f" in t[1:] or "d" in t[1:]))
                 ):
                     out.append(
@@ -984,7 +1036,7 @@ class DeterministicLawEngine:
                 )
             )
 
-        elif subcmd == "commit" and "--amend" in pre_dd:
+        elif subcmd == "commit" and any(_matches_long_prefix(t, "--amend", 5) for t in pre_dd):
             out.append(
                 LawViolation(
                     outcome=rewrite_outcome,
@@ -1043,9 +1095,9 @@ class DeterministicLawEngine:
                 if t.startswith(("--exclude=", "-e")) and len(t) > 2:
                     i += 1
                     continue
-                if t in {"-n", "--dry-run"} or (t.startswith("-") and not t.startswith("--") and "n" in t[1:]):
+                if _matches_long_prefix(t, "--dry-run", 5) or (t.startswith("-") and not t.startswith("--") and "n" in t[1:]):
                     dry_run = True
-                if t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
+                if _matches_long_prefix(t, "--force", 5) or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
                     forced = True
                 i += 1
             if forced and not dry_run:
@@ -1188,21 +1240,6 @@ class DeterministicLawEngine:
                 )
             )
 
-        elif subcmd in {"difftool", "mergetool"} or any(
-            t.startswith(("--upload-pack", "--receive-pack", "--output=")) or t == "--output"
-            for t in pre_dd
-        ):
-            out.append(
-                LawViolation(
-                    outcome=LawOutcome.FORCE_ASK,
-                    rule_id=f"git:{subcmd}-exec-or-write",
-                    reason=f"git {subcmd} invokes an external tool or writes output files.",
-                    non_overridable=True,
-                    matched_command=" ".join(toks[:5]),
-                    command_index=cmd_index,
-                )
-            )
-
         return out
 
     def _check_python_laws(self, py_fact: PythonScriptFact) -> list[LawViolation]:
@@ -1318,6 +1355,8 @@ class DeterministicLawEngine:
 
         # 1. Pure read-only simple commands
         if exe in self._simple_set:
+            if exe == "rg" and any(t == "--pre" or t.startswith("--pre=") for t in args):
+                return False
             return True
 
         # 2. Strictly read-only `find` (explicitly controlled by config.greenlist.allow_readonly_find)
@@ -1341,9 +1380,14 @@ class DeterministicLawEngine:
             if config_overrides or subcmd not in self._safe_git_set:
                 return False
             if subcmd == "branch":
-                unsafe = {"-d", "-D", "-m", "-M", "-c", "-C", "-f", "--force", "--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream"}
-                if any(t in unsafe for t in sub_args):
-                    return False
+                unsafe_long = {"--force", "--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream", "--edit-description"}
+                unsafe_short_chars = set("dDmMcCf")
+                for t in sub_args:
+                    if t in unsafe_long or any(t.startswith(u + "=") for u in unsafe_long):
+                        return False
+                    # FIX Mythos P1-4: check every character of combined short flags (catches `-Mq`, `-Df`)!
+                    if t.startswith("-") and not t.startswith("--") and any(ch in unsafe_short_chars for ch in t[1:]):
+                        return False
                 is_list_mode = any(t in {"-l", "--list", "-a", "--all", "-r", "--remotes", "--show-current"} for t in sub_args)
                 positionals = [t for t in sub_args if not t.startswith("-")]
                 if positionals and not is_list_mode:
@@ -1365,15 +1409,15 @@ class DeterministicLawEngine:
                     return False
             return True
 
-        # 4. Trusted workspace dev/test runners (ONLY inside trusted_workspace_roots & no mutating flags!)
+        # 4. Trusted workspace dev/test runners (ONLY inside trusted_workspace_roots & strict flag validation — Mythos B7!)
         eff_cwd = cmd.effective_cwd or default_cwd
         if _is_inside_roots(eff_cwd, self._cfg.greenlist.trusted_workspace_roots):
             first_arg = args[0] if args else ""
             if (exe, "") in self._trusted_dev_pairs or (exe, first_arg) in self._trusted_dev_pairs:
-                if exe == "rg" and any(t == "--pre" or t.startswith("--pre=") for t in args):
-                    return False
-                if exe == "ruff" and any(t in {"--fix", "--unsafe-fixes", "--fix-only"} for t in args):
-                    return False
+                bad_flags = {"--fix", "--unsafe-fixes", "--fix-only", "--pre", "--basetemp", "--output-file", "--python-executable", "-o", "-f"}
+                for t in args:
+                    if t in bad_flags or any(t.startswith(bf + "=") for bf in bad_flags):
+                        return False
                 return True
 
         return False

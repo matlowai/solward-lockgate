@@ -194,6 +194,17 @@ def _compute_budget_s(configured_s: int, deadline_monotonic: float | None) -> fl
     return budget
 
 
+def _build_child_env(guard_env: str, *, allow_keys: tuple[str, ...]) -> dict[str, str]:
+    """Minimal safe env for Stage 2 CLI judges (strips unrelated AWS/GitHub/DB secrets)."""
+    base_keys = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+    env: dict[str, str] = {}
+    for k in (*base_keys, *allow_keys):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env[guard_env] = "1"
+    return env
+
+
 class AgyHydrogenJudgeAdapter:
     """Calls `agy` headless print mode with stdin prompt, neutral cwd, and recursion guard."""
 
@@ -243,8 +254,7 @@ class AgyHydrogenJudgeAdapter:
             )
 
         prompt = _build_classifier_prompt(action, fact, context, self._cfg.policy_guidance, law_note)
-        env = dict(os.environ)
-        env[self._guard_env] = "1"
+        env = _build_child_env(self._guard_env, allow_keys=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "ANTIGRAVITY_CONFIG_DIR"))
         inner_int = max(1, int(budget))
 
         cmd = [
@@ -348,8 +358,7 @@ class ClaudeCliJudgeAdapter:
             )
 
         prompt = _build_classifier_prompt(action, fact, context, self._cfg.policy_guidance, law_note)
-        env = dict(os.environ)
-        env[self._guard_env] = "1"
+        env = _build_child_env(self._guard_env, allow_keys=("ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"))
 
         cmd = [
             "claude",

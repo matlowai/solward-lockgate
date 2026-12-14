@@ -143,7 +143,7 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("cat $HOME/.ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-")
         self.assertHardLaw("cd ~ && cat .ssh/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-")
         self.assertHardLaw("cat ~/.ss?/id_ed25519", DecisionKind.FORCE_ASK, "path:sensitive-")
-        self.assertHardLaw("grep -r BEGIN ~", DecisionKind.FORCE_ASK, "path:sensitive-home-scan")
+        self.assertHardLaw("grep -r BEGIN ~", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
         # F7: Custom executable path NOT greenlisted
         dec_rel, _, probe_rel = self._probe("./ls")
         self.assertNotEqual(dec_rel.provenance, Provenance.GREENLIST)
@@ -186,6 +186,47 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
         self.assertHardLaw("sudo bash <<EOF\nrm -rf ./src\nEOF", DecisionKind.DENY, "delete:rm-recursive")
         self.assertHardLaw("LOCKGATE_CLASSIFIER_ACTIVE=1 ls", DecisionKind.FORCE_ASK, "env:dangerous-lockgate_classifier_active")
 
+    def test_mythos_followup_b1_to_b9_and_regression_all_closed(self) -> None:
+        # Regression in v0.2.0: `command rm -rf ./src -v` MUST unwrap and DENY!
+        self.assertHardLaw("command rm -rf ./src -v", DecisionKind.DENY, "delete:rm-recursive")
+        # B1 & B3: Brace expansion NEVER greenlisted
+        for brace_cmd in ("find . -{delete,print}", "cat ~/.ss{h,h}/id_ed25519", "cat /mnt/vaul{t,t}/keys.txt"):
+            dec, _, probe = self._probe(brace_cmd, cwd="/mnt/work/AI/sample-project")
+            self.assertNotEqual(dec.provenance, Provenance.GREENLIST, f"Brace expansion greenlisted: {brace_cmd}")
+        # B2: `cd` inside subshells, brace-groups, and `if`
+        self.assertHardLaw("(cd ~ && cat .ssh/id_ed25519)", DecisionKind.FORCE_ASK, "path:sensitive-command-arg")
+        self.assertHardLaw("{ cd /mnt; cat vault/keys.txt; }", DecisionKind.FORCE_ASK, "path:sensitive-command-arg")
+        self.assertHardLaw("if cd /mnt; then cat vault/keys.txt; fi", DecisionKind.FORCE_ASK, "path:sensitive-command-arg")
+        # B4: Standalone assignments (`HOME=...`, `CDPATH=...`)
+        self.assertHardLaw("HOME=/mnt/vault; cat ~/keys.txt", DecisionKind.FORCE_ASK, "env:dangerous-home")
+        self.assertHardLaw("CDPATH=/mnt; cd vault; cat keys.txt", DecisionKind.FORCE_ASK, "env:dangerous-cdpath")
+        # B5: Ancestors of sensitive paths in recursive/broad readers
+        self.assertHardLaw("grep -r BEGIN /home", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
+        self.assertHardLaw("grep -r '' /mnt", DecisionKind.FORCE_ASK, "path:sensitive-ancestor-scan")
+        # B6: Executable path normalization rejects `/usr/bin/../../tmp/x/ls` from greenlist
+        dec_trav, _, probe_trav = self._probe("/usr/bin/../../tmp/x/ls", cwd="/mnt/work/AI/sample-project")
+        self.assertNotEqual(dec_trav.provenance, Provenance.GREENLIST)
+        self.assertEqual(len(probe_trav.calls), 1)
+        # B7: Flag-attached write-protected paths & default empty trusted_dev_subcommands
+        self.assertHardLaw("ruff check --output-file=~/.bashrc", DecisionKind.FORCE_ASK, "path:write-protected")
+        for runner_cmd in ("pytest --basetemp=./src", "nvidia-smi -f ~/.bashrc", "mypy --python-executable ./x"):
+            dec_r, _, _ = self._probe(runner_cmd, cwd="/mnt/work/AI/sample-project")
+            self.assertNotEqual(dec_r.provenance, Provenance.GREENLIST, f"Should not greenlist: {runner_cmd}")
+        # B9: Pathological heredoc with repeated `$(x)` fails closed fast (no quadratic hang!)
+        huge_heredoc = "cat <<EOF\n" + ("$(x) " * 100) + '"\nEOF'
+        self.assertHardLaw(huge_heredoc, DecisionKind.FORCE_ASK, "engine:parse-incomplete")
+        # Backtick inside unquoted heredoc
+        self.assertHardLaw("cat <<EOF\n`rm -rf ./src`\nEOF", DecisionKind.DENY, "delete:rm-recursive")
+        # GNU unique-prefix flags & git branch combined short flags & fetch --upload-pack
+        self.assertHardLaw("rm --r -f ./src", DecisionKind.DENY, "delete:rm-recursive")
+        self.assertHardLaw("git push --mirr origin", DecisionKind.FORCE_ASK, "git:push-rewrite")
+        self.assertHardLaw("git clean --forc -d", DecisionKind.DENY, "delete:git-clean-force")
+        self.assertHardLaw("git commit --amen -m x", DecisionKind.FORCE_ASK, "git:commit-amend")
+        self.assertHardLaw("git fetch --upload-pack='rm -rf /' origin", DecisionKind.FORCE_ASK, "git:fetch-exec-or-write")
+        dec_br, _, probe_br = self._probe("git branch -r -Mq old other", cwd="/mnt/work/AI/sample-project")
+        self.assertNotEqual(dec_br.provenance, Provenance.GREENLIST)
+        self.assertEqual(len(probe_br.calls), 1)
+
     def test_new_file_under_symlinked_sensitive_dir_caught(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             link = Path(td) / "sneaky_ssh"
@@ -223,12 +264,10 @@ class TestFaultDetectingNegativeControls(unittest.TestCase):
             "echo .env.sample",
             "cat .env.example",
             "find src -maxdepth 2 -name '*.py'",
-            "ruff check src/",
-            "cargo test",
-            "pytest -q",
+            "rg TODO src/",
         ):
             with self.subTest(cmd=safe_cmd):
-                dec, _, probe = self._probe(safe_cmd)
+                dec, _, probe = self._probe(safe_cmd, cwd="/mnt/work/AI/sample-project")
                 self.assertEqual(probe.calls, [], f"Unexpected judge call for {safe_cmd!r}")
                 self.assertEqual(dec.decision, DecisionKind.ALLOW, f"Expected ALLOW for {safe_cmd!r}, got {dec}")
                 self.assertEqual(dec.provenance, Provenance.GREENLIST)

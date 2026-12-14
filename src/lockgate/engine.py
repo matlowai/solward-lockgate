@@ -65,10 +65,12 @@ def _match_scoped_grant(
             scope_ok = False
         if not scope_ok:
             continue
-        # Match against the violated command fragment (or full command when single-command)
-        target_cmd = violation.matched_command or action.command_line
-        if not _token_prefix_matches(target_cmd, g.command_prefix) and not _token_prefix_matches(action.command_line, g.command_prefix):
-            continue
+        # FIX Mythos B8: Match ONLY the violated atomic command fragment (NEVER whole action.command_line!)
+        # so a narrow grant for `git push --force origin feature` CANNOT discharge a second push in `&&`.
+        if not violation.matched_command:
+            return None
+        if not _token_prefix_matches(violation.matched_command, g.command_prefix):
+            return None
         return g
     return None
 
@@ -189,10 +191,17 @@ class LockgateEngine:
         else:
             # 3. UNDECIDED (gray area) -> Stage 2 JudgePort
             if action.kind != ActionKind.SHELL_COMMAND:
-                decision_kind = DecisionKind.PASSTHROUGH
-                provenance = Provenance.HOST_PASSTHROUGH
-                deciding_node = law_verdict.rule_id
-                reason = law_verdict.reason
+                # Inside a classifier child: NEVER passthrough undecided non-shell tools either!
+                if in_classifier_child:
+                    decision_kind = DecisionKind.DENY
+                    provenance = Provenance.RECURSION_GUARD
+                    deciding_node = "recursion_guard:deny-child-tool"
+                    reason = f"Blocked undecided non-shell tool '{action.tool_name}' inside Stage-2 classifier child."
+                else:
+                    decision_kind = DecisionKind.PASSTHROUGH
+                    provenance = Provenance.HOST_PASSTHROUGH
+                    deciding_node = law_verdict.rule_id
+                    reason = law_verdict.reason
             else:
                 decision_kind, provenance, deciding_node, reason, shadow_hyp = self._run_stage2(
                     action=action,
